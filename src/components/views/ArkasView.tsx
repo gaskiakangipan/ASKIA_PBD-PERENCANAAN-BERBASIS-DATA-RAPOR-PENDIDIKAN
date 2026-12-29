@@ -35,6 +35,7 @@ import {
   matchArkasReference,
   parseFlexibleNumber,
 } from '../../lib/pbdLogic';
+import { postAiJson, truncateText } from '../../lib/aiClient';
 import { exportArkasExcel } from '../../lib/exportExcel';
 import { exportArkasPdf } from '../../lib/exportPdf';
 import { ConfirmDialog, EmptyState, Modal, SectionHeader, StatCard } from '../SharedUI';
@@ -116,22 +117,21 @@ export function ArkasView({
     setErrorMsg('');
     setFeedback('');
     try {
-      const res = await fetch('/api/ai/suggest-arkas', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          schoolName: school.nama,
-          program: rkt.kegiatanPembenahan,
-          kegiatan: rkt.kegiatanPembenahan,
-          sasaran: rkt.sasaran,
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) {
-        setErrorMsg(json.error || 'Gagal meminta usulan belanja AI.');
+      const result = await postAiJson<{ suggestions?: Record<string, string>[] }>(
+        '/api/ai/suggest-arkas',
+        {
+          schoolName: truncateText(school.nama, 240) || 'Satuan Pendidikan',
+          program: truncateText(rkt.kegiatanPembenahan, 400) || rkt.kegiatanPembenahan,
+          kegiatan: truncateText(rkt.kegiatanPembenahan, 400) || rkt.kegiatanPembenahan,
+          sasaran: truncateText(rkt.sasaran, 300),
+        },
+        { timeoutMs: 65000 },
+      );
+      if (!result.ok) {
+        setErrorMsg(result.error || 'Gagal meminta usulan belanja AI.');
         return;
       }
-      const suggestions = Array.isArray(json.suggestions) ? json.suggestions : [];
+      const suggestions = Array.isArray(result.data?.suggestions) ? result.data.suggestions : [];
       const newItems: ArkasItem[] = suggestions.map((s: Record<string, string>, idx: number) => ({
         id: `arkas-ai-${Date.now()}-${idx}`,
         rktId: rkt.id,
@@ -156,8 +156,6 @@ export function ArkasView({
         `Menambahkan ${newItems.length} usulan uraian belanja sementara. Harap lengkapi harga satuan sesuai SSH/SBM/SIPLah resmi.`,
       );
       setAiModalOpen(false);
-    } catch {
-      setErrorMsg('Tidak dapat terhubung ke layanan AI.');
     } finally {
       setAiLoading(false);
     }

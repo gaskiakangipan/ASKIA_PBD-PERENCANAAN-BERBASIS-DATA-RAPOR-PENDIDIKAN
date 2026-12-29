@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import { GoogleGenAI } from '@google/genai';
@@ -9,7 +9,7 @@ const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '4mb' }));
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -29,48 +29,168 @@ function sendAiMissingKey(res: Response): void {
   });
 }
 
-function extractGeminiError(err: unknown): { status: number; message: string } {
+function extractGeminiError(err: unknown): { status: number; message: string; retryable: boolean } {
   const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
   if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
     return {
       status: 429,
-      message: 'Kuota layanan AI sedang penuh. Coba beberapa saat lagi.',
+      message: 'Kuota layanan AI sedang penuh. Tunggu beberapa detik lalu coba lagi.',
+      retryable: true,
     };
   }
-  if (msg.includes('403') || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
+  if (
+    msg.includes('403') ||
+    msg.includes('PERMISSION_DENIED') ||
+    msg.includes('API_KEY_INVALID') ||
+    lower.includes('api key not valid')
+  ) {
     return {
       status: 403,
       message: 'Kunci API Gemini tidak valid atau belum aktif. Periksa pengaturan Secrets.',
+      retryable: false,
+    };
+  }
+  if (msg.includes('404') || msg.includes('NOT_FOUND')) {
+    return {
+      status: 404,
+      message: 'Model layanan AI tidak ditemukan. Silakan hubungi pengelola aplikasi.',
+      retryable: false,
+    };
+  }
+  if (
+    msg.includes('503') ||
+    msg.includes('500') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('INTERNAL') ||
+    lower.includes('timeout') ||
+    lower.includes('fetch failed') ||
+    lower.includes('econnreset')
+  ) {
+    return {
+      status: 503,
+      message: 'Server AI sedang sibuk atau koneksi sementara terputus. Coba ulangi beberapa saat lagi.',
+      retryable: true,
     };
   }
   return {
     status: 500,
     message: `Gagal memproses analisis AI: ${msg.slice(0, 220)}`,
+    retryable: false,
   };
 }
+
+function extractInteractionText(interaction: unknown): string {
+  if (!interaction || typeof interaction !== 'object') return '';
+  const obj = interaction as {
+    output_text?: string;
+    steps?: Array<{
+      type?: string;
+      content?: Array<{ type?: string; text?: string }>;
+    }>;
+  };
+  if (typeof obj.output_text === 'string' && obj.output_text.trim()) {
+    return obj.output_text.trim();
+  }
+  if (Array.isArray(obj.steps)) {
+    const parts: string[] = [];
+    for (const step of obj.steps) {
+      if (step?.type === 'model_output' && Array.isArray(step.content)) {
+        for (const block of step.content) {
+          if (block?.type === 'text' && typeof block.text === 'string') {
+            parts.push(block.text);
+          }
+        }
+      }
+    }
+    if (parts.length > 0) return parts.join('').trim();
+  }
+  return '';
+}
+
+function parseJsonResponse(rawText: string): unknown {
+  let cleaned = rawText.trim();
+  if (cleaned.startsWith('```')) {
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  }
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+    }
+    throw new Error('Respons AI tidak berformat JSON yang valid.');
+  }
+}
+
+async function runWithRetry<T>(fn: () => Promise<T>, label: string): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    const info = extractGeminiError(err);
+    if (!info.retryable) throw err;
+    console.warn(`[${label}] Transient AI error, retrying once:`, info.message);
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    return await fn();
+  }
+}
+
+const clampedStr = (max: number) =>
+  z.string().transform((s) => {
+    const trimmed = s.trim();
+    return trimmed.length > max ? `${trimmed.slice(0, max - 1)}…` : trimmed;
+  });
+
+const optionalClampedStr = (max: number) =>
+  z
+    .string()
+    .nullable()
+    .optional()
+    .transform((s) => {
+      if (!s) return undefined;
+      const trimmed = s.trim();
+      if (!trimmed) return undefined;
+      return trimmed.length > max ? `${trimmed.slice(0, max - 1)}…` : trimmed;
+    });
 
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ ok: true, aiConfigured: Boolean(getGeminiClient()) });
 });
 
 const IndicatorSchema = z.object({
-  id: z.string().max(128),
-  kode: z.string().max(40),
-  nama: z.string().max(240),
-  capaianLabel: z.string().max(160),
-  kategori: z.string().max(40),
+  id: clampedStr(160),
+  kode: clampedStr(60),
+  nama: clampedStr(300),
+  capaianLabel: clampedStr(200),
+  kategori: clampedStr(60),
   skorBerjalan: z.number().nullable(),
   skorSebelumnya: z.number().nullable(),
   perubahan: z.number().nullable(),
-  statusTren: z.string().max(80),
-  deskripsi: z.string().max(600).optional(),
-  rekomendasiSumber: z.string().max(600).optional(),
+  statusTren: clampedStr(120),
+  deskripsi: optionalClampedStr(800),
+  rekomendasiSumber: optionalClampedStr(800),
 });
 
 const AnalyzeBodySchema = z.object({
-  schoolName: z.string().max(200),
-  jenjang: z.string().max(40),
-  indicators: z.array(IndicatorSchema).min(1).max(30),
+  schoolName: clampedStr(240),
+  jenjang: clampedStr(60),
+  indicators: z.array(IndicatorSchema).min(1).max(15),
+});
+
+const AnalyzeOutputSchema = z.object({
+  analyses: z.array(
+    z.object({
+      id: z.string(),
+      masalahBukti: z.string().default(''),
+      akarMasalahDugaan: z.string().default(''),
+      rekomendasiPembenahan: z.string().default(''),
+      alasanPemilihan: z.string().default(''),
+      sasaranPerubahan: z.string().default(''),
+      indikatorKeberhasilan: z.string().default(''),
+    }),
+  ),
 });
 
 app.post('/api/ai/analyze', async (req: Request, res: Response) => {
@@ -81,6 +201,7 @@ app.post('/api/ai/analyze', async (req: Request, res: Response) => {
   }
   const parsed = AnalyzeBodySchema.safeParse(req.body);
   if (!parsed.success) {
+    console.warn('[/api/ai/analyze] Invalid body:', parsed.error.issues.slice(0, 3));
     res.status(400).json({ error: 'Format data indikator tidak valid.' });
     return;
   }
@@ -91,69 +212,98 @@ app.post('/api/ai/analyze', async (req: Request, res: Response) => {
       'Tugas: Susun analisis kualitatif Perencanaan Berbasis Data (PBD) dalam bahasa Indonesia baku untuk setiap indikator berikut.',
       'Aturan ketat:',
       '- DILARANG mengarang skor, angka statistik baru, atau fakta sekolah yang tidak tertulis di data.',
-      '- Bedakan secara tegas antara masalah yang langsung ditunjukkan data (masalahBukti) dan dugaan akar masalah yang perlu diverifikasi sekolah (awall dengan "[Perlu Verifikasi Sekolah]").',
+      '- Tulis setiap field secara ringkas, jelas, dan padat (1 sampai 2 kalimat efektif).',
+      '- Bedakan secara tegas antara masalah yang langsung ditunjukkan data (masalahBukti) dan dugaan akar masalah yang perlu diverifikasi sekolah (awali dengan "[Perlu Verifikasi Sekolah]").',
       '- Jangan menganggap rekomendasi sebagai keputusan final sekolah.',
+      '- Pastikan setiap objek pada array analyses menyertakan id persis sesuai data input.',
       'Data indikator (JSON):',
       JSON.stringify(indicators),
     ].join('\n');
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: prompt,
-      system_instruction:
-        'Anda adalah analis Perencanaan Berbasis Data (PBD) pendidikan Indonesia yang teliti, objektif, dan hanya menyimpulkan berdasarkan data yang diberikan. Jawab dalam format JSON sesuai skema.',
-      generation_config: { thinking_level: 'low' },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            analyses: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  id: { type: 'string' },
-                  masalahBukti: { type: 'string' },
-                  akarMasalahDugaan: { type: 'string' },
-                  rekomendasiPembenahan: { type: 'string' },
-                  alasanPemilihan: { type: 'string' },
-                  sasaranPerubahan: { type: 'string' },
-                  indikatorKeberhasilan: { type: 'string' },
+    const interaction = await runWithRetry(
+      () =>
+        ai.interactions.create({
+          model: 'gemini-helium',
+          input: prompt,
+          system_instruction:
+            'Anda adalah analis Perencanaan Berbasis Data (PBD) pendidikan Indonesia yang teliti, objektif, ringkas, dan hanya menyimpulkan berdasarkan data yang diberikan. Jawab dalam format JSON sesuai skema.',
+          generation_config: { thinking_level: 'minimal' },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                analyses: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      id: { type: 'string' },
+                      masalahBukti: { type: 'string' },
+                      akarMasalahDugaan: { type: 'string' },
+                      rekomendasiPembenahan: { type: 'string' },
+                      alasanPemilihan: { type: 'string' },
+                      sasaranPerubahan: { type: 'string' },
+                      indikatorKeberhasilan: { type: 'string' },
+                    },
+                    required: [
+                      'id',
+                      'masalahBukti',
+                      'akarMasalahDugaan',
+                      'rekomendasiPembenahan',
+                      'alasanPemilihan',
+                      'sasaranPerubahan',
+                      'indikatorKeberhasilan',
+                    ],
+                  },
                 },
-                required: [
-                  'id',
-                  'masalahBukti',
-                  'akarMasalahDugaan',
-                  'rekomendasiPembenahan',
-                  'alasanPemilihan',
-                  'sasaranPerubahan',
-                  'indikatorKeberhasilan',
-                ],
               },
+              required: ['analyses'],
             },
           },
-          required: ['analyses'],
-        },
-      },
-    });
+        }),
+      '/api/ai/analyze',
+    );
 
-    const raw = interaction.output_text?.trim() || '{"analyses":[]}';
-    const data = JSON.parse(raw);
-    res.json(data);
+    const raw = extractInteractionText(interaction);
+    if (!raw) {
+      res.status(502).json({ error: 'Respons analisis AI kosong. Silakan coba kembali.' });
+      return;
+    }
+    const validated = AnalyzeOutputSchema.safeParse(parseJsonResponse(raw));
+    if (!validated.success) {
+      console.error('[/api/ai/analyze] Schema mismatch:', validated.error.issues.slice(0, 3));
+      res.status(502).json({ error: 'Format hasil analisis AI tidak sesuai. Silakan coba kembali.' });
+      return;
+    }
+    res.json(validated.data);
   } catch (err) {
+    console.error('[/api/ai/analyze] Failed:', err instanceof Error ? err.message : err);
     const info = extractGeminiError(err);
     res.status(info.status).json({ error: info.message });
   }
 });
 
 const SuggestArkasSchema = z.object({
-  schoolName: z.string().max(200),
-  kegiatan: z.string().max(300),
-  program: z.string().max(300),
-  sasaran: z.string().max(240).optional(),
+  schoolName: clampedStr(240),
+  kegiatan: clampedStr(400),
+  program: clampedStr(400),
+  sasaran: optionalClampedStr(300),
+});
+
+const SuggestArkasOutputSchema = z.object({
+  suggestions: z.array(
+    z.object({
+      subkegiatan: z.string().default(''),
+      komponen: z.string().default(''),
+      uraianBelanja: z.string().default(''),
+      spesifikasi: z.string().default(''),
+      satuan: z.string().default('Paket'),
+      keterangan: z.string().default(''),
+    }),
+  ),
 });
 
 app.post('/api/ai/suggest-arkas', async (req: Request, res: Response) => {
@@ -177,63 +327,92 @@ app.post('/api/ai/suggest-arkas', async (req: Request, res: Response) => {
       'Berikan 3 sampai 5 rekomendasi uraian belanja SEMENTARA yang relevan untuk kegiatan ini.',
       'Aturan ketat:',
       '- DILARANG mengarang kode rekening ARKAS, kode kegiatan resmi, atau standar harga satuan resmi.',
-      '- Berikan hargaSatuan = 0 agar diisi sendiri oleh sekolah sesuai SSH/SBM/SIPLah resmi.',
       '- Cantumkan satuan dan catatan verifikasi yang jelas.',
     ].join('\n');
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: prompt,
-      system_instruction:
-        'Anda adalah pendamping perencanaan anggaran sekolah Indonesia. Jangan pernah mengarang kode rekening ARKAS atau harga satuan resmi. Gunakan bahasa Indonesia baku.',
-      generation_config: { thinking_level: 'low' },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            suggestions: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  subkegiatan: { type: 'string' },
-                  komponen: { type: 'string' },
-                  uraianBelanja: { type: 'string' },
-                  spesifikasi: { type: 'string' },
-                  satuan: { type: 'string' },
-                  keterangan: { type: 'string' },
+    const interaction = await runWithRetry(
+      () =>
+        ai.interactions.create({
+          model: 'gemini-helium',
+          input: prompt,
+          system_instruction:
+            'Anda adalah pendamping perencanaan anggaran sekolah Indonesia. Jangan pernah mengarang kode rekening ARKAS atau harga satuan resmi. Gunakan bahasa Indonesia baku.',
+          generation_config: { thinking_level: 'minimal' },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                suggestions: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      subkegiatan: { type: 'string' },
+                      komponen: { type: 'string' },
+                      uraianBelanja: { type: 'string' },
+                      spesifikasi: { type: 'string' },
+                      satuan: { type: 'string' },
+                      keterangan: { type: 'string' },
+                    },
+                    required: [
+                      'subkegiatan',
+                      'komponen',
+                      'uraianBelanja',
+                      'spesifikasi',
+                      'satuan',
+                      'keterangan',
+                    ],
+                  },
                 },
-                required: ['subkegiatan', 'komponen', 'uraianBelanja', 'spesifikasi', 'satuan', 'keterangan'],
               },
+              required: ['suggestions'],
             },
           },
-          required: ['suggestions'],
-        },
-      },
-    });
+        }),
+      '/api/ai/suggest-arkas',
+    );
 
-    const raw = interaction.output_text?.trim() || '{"suggestions":[]}';
-    res.json(JSON.parse(raw));
+    const raw = extractInteractionText(interaction);
+    if (!raw) {
+      res.status(502).json({ error: 'Respons usulan ARKAS AI kosong. Silakan coba kembali.' });
+      return;
+    }
+    const validated = SuggestArkasOutputSchema.safeParse(parseJsonResponse(raw));
+    if (!validated.success) {
+      res.status(502).json({ error: 'Format usulan ARKAS AI tidak sesuai. Silakan coba kembali.' });
+      return;
+    }
+    res.json(validated.data);
   } catch (err) {
+    console.error('[/api/ai/suggest-arkas] Failed:', err instanceof Error ? err.message : err);
     const info = extractGeminiError(err);
     res.status(info.status).json({ error: info.message });
   }
 });
 
 const DraftNarrativeSchema = z.object({
-  schoolName: z.string().max(200),
-  jenjang: z.string().max(40),
-  periodeLabel: z.string().max(120),
+  schoolName: clampedStr(240),
+  jenjang: clampedStr(60),
+  periodeLabel: clampedStr(160),
   totalIndikator: z.number(),
   jumlahBaik: z.number(),
   jumlahSedang: z.number(),
   jumlahKurang: z.number(),
   jumlahPrioritas: z.number(),
   totalAnggaran: z.number(),
-  topPriorityNames: z.array(z.string().max(200)).max(10),
+  topPriorityNames: z.array(clampedStr(260)).max(10),
+});
+
+const DraftNarrativeOutputSchema = z.object({
+  kataPengantar: z.string().default(''),
+  pendahuluan: z.string().default(''),
+  gambaranUmum: z.string().default(''),
+  rencanaTindakLanjut: z.string().default(''),
+  monitoringEvaluasi: z.string().default(''),
+  penutup: z.string().default(''),
 });
 
 app.post('/api/ai/draft-pbd-narrative', async (req: Request, res: Response) => {
@@ -254,44 +433,80 @@ app.post('/api/ai/draft-pbd-narrative', async (req: Request, res: Response) => {
       JSON.stringify(d),
     ].join('\n');
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: prompt,
-      system_instruction:
-        'Anda adalah penyusun dokumen resmi pendidikan Indonesia. Gunakan bahasa formal baku, akurat sesuai angka yang diberikan, tanpa mengarang fakta sekolah.',
-      generation_config: { thinking_level: 'low' },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            kataPengantar: { type: 'string' },
-            pendahuluan: { type: 'string' },
-            gambaranUmum: { type: 'string' },
-            rencanaTindakLanjut: { type: 'string' },
-            monitoringEvaluasi: { type: 'string' },
-            penutup: { type: 'string' },
+    const interaction = await runWithRetry(
+      () =>
+        ai.interactions.create({
+          model: 'gemini-helium',
+          input: prompt,
+          system_instruction:
+            'Anda adalah penyusun dokumen resmi pendidikan Indonesia. Gunakan bahasa formal baku, akurat sesuai angka yang diberikan, tanpa mengarang fakta sekolah.',
+          generation_config: { thinking_level: 'minimal' },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                kataPengantar: { type: 'string' },
+                pendahuluan: { type: 'string' },
+                gambaranUmum: { type: 'string' },
+                rencanaTindakLanjut: { type: 'string' },
+                monitoringEvaluasi: { type: 'string' },
+                penutup: { type: 'string' },
+              },
+              required: [
+                'kataPengantar',
+                'pendahuluan',
+                'gambaranUmum',
+                'rencanaTindakLanjut',
+                'monitoringEvaluasi',
+                'penutup',
+              ],
+            },
           },
-          required: [
-            'kataPengantar',
-            'pendahuluan',
-            'gambaranUmum',
-            'rencanaTindakLanjut',
-            'monitoringEvaluasi',
-            'penutup',
-          ],
-        },
-      },
-    });
+        }),
+      '/api/ai/draft-pbd-narrative',
+    );
 
-    const raw = interaction.output_text?.trim() || '{}';
-    res.json(JSON.parse(raw));
+    const raw = extractInteractionText(interaction);
+    if (!raw) {
+      res.status(502).json({ error: 'Respons draf narasi AI kosong. Silakan coba kembali.' });
+      return;
+    }
+    const validated = DraftNarrativeOutputSchema.safeParse(parseJsonResponse(raw));
+    if (!validated.success) {
+      res.status(502).json({ error: 'Format draf narasi AI tidak sesuai. Silakan coba kembali.' });
+      return;
+    }
+    res.json(validated.data);
   } catch (err) {
+    console.error('[/api/ai/draft-pbd-narrative] Failed:', err instanceof Error ? err.message : err);
     const info = extractGeminiError(err);
     res.status(info.status).json({ error: info.message });
   }
+});
+
+// Ensure unknown /api routes always return JSON rather than SPA index.html
+app.use('/api', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
+});
+
+// Return JSON errors for malformed request bodies or oversized payloads
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  const anyErr = err as { type?: string; status?: number; message?: string };
+  if (anyErr?.type === 'entity.too.large') {
+    res.status(413).json({ error: 'Ukuran data yang dikirim terlalu besar.' });
+    return;
+  }
+  if (anyErr?.type === 'entity.parse.failed') {
+    res.status(400).json({ error: 'Format JSON permintaan tidak valid.' });
+    return;
+  }
+  console.error('[server] Unhandled error:', anyErr?.message || err);
+  res.status(anyErr?.status && anyErr.status >= 400 ? anyErr.status : 500).json({
+    error: 'Terjadi kesalahan pada server.',
+  });
 });
 
 async function startServer() {

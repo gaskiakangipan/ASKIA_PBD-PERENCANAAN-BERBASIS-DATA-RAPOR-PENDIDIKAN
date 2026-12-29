@@ -7,6 +7,7 @@ import type {
   SchoolIdentity,
 } from '../../types/pbd';
 import { buildArkasRecap, formatNumberId, formatRupiah } from '../../lib/pbdLogic';
+import { postAiJson, truncateText } from '../../lib/aiClient';
 import { exportFullPbdDocx } from '../../lib/exportWord';
 import { SectionHeader } from '../SharedUI';
 
@@ -33,27 +34,29 @@ export function DokumenPbdView({
     setErrorMsg('');
     setFeedback('');
     try {
-      const res = await fetch('/api/ai/draft-pbd-narrative', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          schoolName: school.nama,
-          jenjang: school.jenjang,
-          periodeLabel: data.period.label,
+      const result = await postAiJson<Partial<DocumentNarratives>>(
+        '/api/ai/draft-pbd-narrative',
+        {
+          schoolName: truncateText(school.nama, 240) || 'Satuan Pendidikan',
+          jenjang: truncateText(school.jenjang, 60) || 'Umum',
+          periodeLabel: truncateText(data.period.label, 160) || data.period.label,
           totalIndikator: data.indicators.length,
           jumlahBaik: data.indicators.filter((i) => i.kategori === 'Baik').length,
           jumlahSedang: data.indicators.filter((i) => i.kategori === 'Sedang').length,
           jumlahKurang: data.indicators.filter((i) => i.kategori === 'Kurang').length,
           jumlahPrioritas: data.priorities.length,
           totalAnggaran: recap.totalAnggaran,
-          topPriorityNames: data.priorities.slice(0, 6).map((p) => `${p.kode} ${p.nama}`),
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) {
-        setErrorMsg(json.error || 'Gagal menyusun draf narasi AI.');
+          topPriorityNames: data.priorities
+            .slice(0, 6)
+            .map((p) => truncateText(`${p.kode} ${p.nama}`, 260) || p.kode),
+        },
+        { timeoutMs: 65000 },
+      );
+      if (!result.ok || !result.data) {
+        setErrorMsg(result.error || 'Gagal menyusun draf narasi AI.');
         return;
       }
+      const json = result.data;
       const nextNarratives: DocumentNarratives = {
         kataPengantar: json.kataPengantar || narratives.kataPengantar,
         pendahuluan: json.pendahuluan || narratives.pendahuluan,
@@ -65,8 +68,6 @@ export function DokumenPbdView({
       setNarratives(nextNarratives);
       onSaveDocumentMeta(settings, nextNarratives);
       setFeedback('Draf narasi formal Dokumen PBD berhasil diperbarui.');
-    } catch {
-      setErrorMsg('Tidak dapat terhubung ke layanan AI.');
     } finally {
       setAiLoading(false);
     }

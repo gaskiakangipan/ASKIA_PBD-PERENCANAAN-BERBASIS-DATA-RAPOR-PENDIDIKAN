@@ -1,11 +1,14 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  CheckCircle2,
   Download,
   Eye,
+  Loader2,
   Printer,
   Search,
   Sparkles,
+  Square,
   Star,
 } from 'lucide-react';
 import type {
@@ -15,9 +18,66 @@ import type {
   SchoolIdentity,
 } from '../../types/pbd';
 import { formatNumberId } from '../../lib/pbdLogic';
+import { postAiJson, truncateText } from '../../lib/aiClient';
 import { exportProcessedRaporExcel } from '../../lib/exportExcel';
 import { exportAnalisisPdf } from '../../lib/exportPdf';
 import { CategoryText, Modal, SectionHeader, TrendText } from '../SharedUI';
+
+const AI_BATCH_SIZE = 5;
+const AI_MAX_BATCH_INDICATORS = 15;
+
+interface AiAnalysisItem {
+  id: string;
+  masalahBukti?: string;
+  akarMasalahDugaan?: string;
+  rekomendasiPembenahan?: string;
+  alasanPemilihan?: string;
+  sasaranPerubahan?: string;
+  indikatorKeberhasilan?: string;
+}
+
+function toAiPayloadIndicator(i: RaporIndicator) {
+  return {
+    id: i.id,
+    kode: truncateText(i.kode, 60) || i.kode,
+    nama: truncateText(i.nama, 300) || i.nama,
+    capaianLabel: truncateText(i.capaianLabel, 200) || i.capaianLabel,
+    kategori: truncateText(i.kategori, 60) || i.kategori,
+    skorBerjalan: i.skorBerjalan,
+    skorSebelumnya: i.skorSebelumnya,
+    perubahan: i.perubahan,
+    statusTren: truncateText(i.statusTren, 120) || i.statusTren,
+    deskripsi: truncateText(i.deskripsi, 800),
+    rekomendasiSumber: truncateText(i.rekomendasiSumber, 800),
+  };
+}
+
+function mergeAnalyses(
+  baseList: RaporIndicator[],
+  analyses: AiAnalysisItem[],
+): { next: RaporIndicator[]; updatedCount: number } {
+  const map = new Map<string, Partial<RaporIndicator>>();
+  for (const a of analyses) {
+    if (!a || !a.id) continue;
+    map.set(a.id, {
+      ...(a.masalahBukti ? { masalahBukti: a.masalahBukti } : {}),
+      ...(a.akarMasalahDugaan ? { akarMasalahDugaan: a.akarMasalahDugaan } : {}),
+      ...(a.rekomendasiPembenahan ? { rekomendasiPembenahan: a.rekomendasiPembenahan } : {}),
+      ...(a.alasanPemilihan ? { alasanPemilihan: a.alasanPemilihan } : {}),
+      ...(a.sasaranPerubahan ? { sasaranPerubahan: a.sasaranPerubahan } : {}),
+      ...(a.indikatorKeberhasilan ? { indikatorKeberhasilan: a.indikatorKeberhasilan } : {}),
+      sumberAnalisis: 'ai' as const,
+    });
+  }
+  let updatedCount = 0;
+  const next = baseList.map((ind) => {
+    const patch = map.get(ind.id);
+    if (!patch) return ind;
+    updatedCount += 1;
+    return { ...ind, ...patch };
+  });
+  return { next, updatedCount };
+}
 
 export function AnalysisView({
   school,
@@ -38,8 +98,18 @@ export function AnalysisView({
   const [sortBy, setSortBy] = useState<'kode' | 'perubahan_turun' | 'prioritas'>('prioritas');
   const [activeInd, setActiveInd] = useState<RaporIndicator | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
+  const [aiProgress, setAiProgress] = useState<{ done: number; total: number; label: string } | null>(null);
   const [aiError, setAiError] = useState('');
   const [aiSuccess, setAiSuccess] = useState('');
+  const [singleAiLoading, setSingleAiLoading] = useState(false);
+  const [singleAiError, setSingleAiError] = useState('');
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -61,70 +131,146 @@ export function AnalysisView({
     });
   }, [data.indicators, search, catFilter, prioFilter, sortBy]);
 
+  const handleStopAiAnalysis = () => {
+    abortRef.current?.abort();
+  };
+
   const handleRunAiAnalysis = async () => {
-    if (data.indicators.length === 0) return;
+    const targets = filtered.slice(0, AI_MAX_BATCH_INDICATORS);
+    if (targets.length === 0) return;
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setAiLoading(true);
     setAiError('');
     setAiSuccess('');
+    setAiProgress({ done: 0, total: targets.length, label: 'Menyiapkan analisis…' });
+
+    let latestList = data.indicators;
+    let totalUpdated = 0;
+    let stoppedByUser = false;
+
     try {
-      const targetBatch = filtered.slice(0, 15);
-      const res = await fetch('/api/ai/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          schoolName: school.nama,
-          jenjang: school.jenjang,
-          indicators: targetBatch.map((i) => ({
-            id: i.id,
-            kode: i.kode,
-            nama: i.nama,
-            capaianLabel: i.capaianLabel,
-            kategori: i.kategori,
-            skorBerjalan: i.skorBerjalan,
-            skorSebelumnya: i.skorSebelumnya,
-            perubahan: i.perubahan,
-            statusTren: i.statusTren,
-            deskripsi: i.deskripsi,
-            rekomendasiSumber: i.rekomendasiSumber,
-          })),
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) {
-        setAiError(json.error || 'Gagal menjalankan analisis AI.');
-        return;
-      }
-      const analyses = Array.isArray(json.analyses) ? json.analyses : [];
-      if (analyses.length === 0) {
-        setAiError('Respons analisis AI kosong.');
-        return;
-      }
-      const map = new Map<string, Partial<RaporIndicator>>(
-        analyses.map((a: Record<string, string>) => [
-          a.id,
+      for (let start = 0; start < targets.length; start += AI_BATCH_SIZE) {
+        if (controller.signal.aborted) {
+          stoppedByUser = true;
+          break;
+        }
+        const chunk = targets.slice(start, start + AI_BATCH_SIZE);
+        const rangeEnd = start + chunk.length;
+        setAiProgress({
+          done: start,
+          total: targets.length,
+          label: `Menganalisis indikator ${start + 1}–${rangeEnd} dari ${targets.length}…`,
+        });
+
+        const result = await postAiJson<{ analyses?: AiAnalysisItem[] }>(
+          '/api/ai/analyze',
           {
-            masalahBukti: a.masalahBukti,
-            akarMasalahDugaan: a.akarMasalahDugaan,
-            rekomendasiPembenahan: a.rekomendasiPembenahan,
-            alasanPemilihan: a.alasanPemilihan,
-            sasaranPerubahan: a.sasaranPerubahan,
-            indikatorKeberhasilan: a.indikatorKeberhasilan,
-            sumberAnalisis: 'ai' as const,
+            schoolName: truncateText(school.nama, 240) || 'Satuan Pendidikan',
+            jenjang: truncateText(school.jenjang, 60) || 'Umum',
+            indicators: chunk.map(toAiPayloadIndicator),
           },
-        ]),
-      );
-      const next = data.indicators.map((ind) => {
-        const patch = map.get(ind.id);
-        return patch ? { ...ind, ...patch } : ind;
-      });
-      onBatchUpdateIndicators(next);
-      setAiSuccess(
-        `Analisis kualitatif AI berhasil memperbarui ${analyses.length} indikator. Seluruh hasil tetap dapat Anda tinjau dan sunting.`,
-      );
-    } catch {
-      setAiError('Tidak dapat terhubung ke server analisis AI.');
+          { signal: controller.signal, timeoutMs: 65000 },
+        );
+
+        if (result.aborted) {
+          stoppedByUser = true;
+          break;
+        }
+        if (!result.ok) {
+          setAiError(
+            totalUpdated > 0
+              ? `${result.error || 'Gagal menjalankan analisis AI.'} (${totalUpdated} indikator sebelumnya sudah tersimpan.)`
+              : result.error || 'Gagal menjalankan analisis AI.',
+          );
+          return;
+        }
+
+        const analyses = Array.isArray(result.data?.analyses) ? result.data.analyses : [];
+        if (analyses.length === 0) {
+          setAiError(
+            totalUpdated > 0
+              ? `Respons analisis AI kosong pada kelompok ${start + 1}–${rangeEnd}. (${totalUpdated} indikator sebelumnya sudah tersimpan.)`
+              : 'Respons analisis AI kosong. Silakan coba kembali.',
+          );
+          return;
+        }
+
+        const merged = mergeAnalyses(latestList, analyses);
+        latestList = merged.next;
+        totalUpdated += merged.updatedCount;
+        onBatchUpdateIndicators(latestList);
+        setAiProgress({
+          done: rangeEnd,
+          total: targets.length,
+          label: `Tersimpan ${totalUpdated} dari ${targets.length} indikator…`,
+        });
+      }
+
+      if (stoppedByUser) {
+        if (totalUpdated > 0) {
+          setAiSuccess(
+            `Proses dihentikan. ${totalUpdated} indikator yang telah selesai tetap tersimpan otomatis.`,
+          );
+        }
+      } else if (totalUpdated > 0) {
+        const extraHint =
+          filtered.length > AI_MAX_BATCH_INDICATORS
+            ? ' Gunakan filter pencarian atau tombol Detail untuk menganalisis indikator lainnya.'
+            : '';
+        setAiSuccess(
+          `Analisis kualitatif AI berhasil memperbarui ${totalUpdated} indikator dan telah disimpan.${extraHint}`,
+        );
+      } else {
+        setAiError('Tidak ada indikator yang diperbarui dari respons AI.');
+      }
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setAiLoading(false);
+      setAiProgress(null);
+    }
+  };
+
+  const handleRunSingleAi = async () => {
+    if (!activeInd) return;
+    setSingleAiLoading(true);
+    setSingleAiError('');
+    try {
+      const result = await postAiJson<{ analyses?: AiAnalysisItem[] }>(
+        '/api/ai/analyze',
+        {
+          schoolName: truncateText(school.nama, 240) || 'Satuan Pendidikan',
+          jenjang: truncateText(school.jenjang, 60) || 'Umum',
+          indicators: [toAiPayloadIndicator(activeInd)],
+        },
+        { timeoutMs: 65000 },
+      );
+      if (!result.ok) {
+        setSingleAiError(result.error || 'Gagal menjalankan analisis AI untuk indikator ini.');
+        return;
+      }
+      const item = Array.isArray(result.data?.analyses) ? result.data.analyses[0] : undefined;
+      if (!item) {
+        setSingleAiError('Respons analisis AI kosong. Silakan coba kembali.');
+        return;
+      }
+      setActiveInd({
+        ...activeInd,
+        ...(item.masalahBukti ? { masalahBukti: item.masalahBukti } : {}),
+        ...(item.akarMasalahDugaan ? { akarMasalahDugaan: item.akarMasalahDugaan } : {}),
+        ...(item.rekomendasiPembenahan ? { rekomendasiPembenahan: item.rekomendasiPembenahan } : {}),
+        ...(item.alasanPemilihan ? { alasanPemilihan: item.alasanPemilihan } : {}),
+        ...(item.sasaranPerubahan ? { sasaranPerubahan: item.sasaranPerubahan } : {}),
+        ...(item.indikatorKeberhasilan ? { indikatorKeberhasilan: item.indikatorKeberhasilan } : {}),
+        sumberAnalisis: 'ai',
+      });
+    } finally {
+      setSingleAiLoading(false);
     }
   };
 
@@ -135,15 +281,26 @@ export function AnalysisView({
         subtitle="Perhitungan perubahan skor dilakukan secara deterministik. Masalah berbasis bukti dipisahkan dari dugaan akar masalah yang perlu diverifikasi sekolah."
         actions={
           <>
-            <button
-              type="button"
-              disabled={aiLoading || data.indicators.length === 0}
-              onClick={() => void handleRunAiAnalysis()}
-              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-[#1E103D] bg-[#EAB308] rounded-lg hover:bg-amber-400 disabled:opacity-50 transition-colors whitespace-nowrap"
-            >
-              <Sparkles className="w-4 h-4" />
-              {aiLoading ? 'Menganalisis…' : 'Analisis Kualitatif AI'}
-            </button>
+            {aiLoading ? (
+              <button
+                type="button"
+                onClick={handleStopAiAnalysis}
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-red-800 bg-red-100 rounded-lg hover:bg-red-200 transition-colors whitespace-nowrap"
+              >
+                <Square className="w-3.5 h-3.5 fill-red-700" />
+                Hentikan Analisis
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={filtered.length === 0}
+                onClick={() => void handleRunAiAnalysis()}
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-[#1E103D] bg-[#EAB308] rounded-lg hover:bg-amber-400 disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                <Sparkles className="w-4 h-4" />
+                Analisis Kualitatif AI
+              </button>
+            )}
             <button
               type="button"
               onClick={() => exportAnalisisPdf(school, data)}
@@ -164,6 +321,28 @@ export function AnalysisView({
         }
       />
 
+      {aiProgress && (
+        <div className="bg-[#F5F3FF] border border-purple-200 rounded-xl px-4 py-3 space-y-2">
+          <div className="flex items-center justify-between gap-3 text-sm text-[#3B1E7A] font-medium">
+            <span className="inline-flex items-center gap-2">
+              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+              {aiProgress.label}
+            </span>
+            <span className="text-xs font-mono tabular-nums">
+              {aiProgress.done}/{aiProgress.total}
+            </span>
+          </div>
+          <div className="w-full h-1.5 bg-purple-100 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-[#6D28D9] transition-all duration-300"
+              style={{
+                width: `${Math.max(6, Math.round((aiProgress.done / Math.max(1, aiProgress.total)) * 100))}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {aiError && (
         <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 flex items-start gap-2.5 text-sm text-red-800">
           <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
@@ -171,8 +350,9 @@ export function AnalysisView({
         </div>
       )}
       {aiSuccess && (
-        <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 text-sm text-emerald-800">
-          {aiSuccess}
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 flex items-start gap-2.5 text-sm text-emerald-800">
+          <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0" />
+          <span>{aiSuccess}</span>
         </div>
       )}
 
@@ -317,7 +497,10 @@ export function AnalysisView({
                     <td className="px-3 py-3 text-right whitespace-nowrap">
                       <button
                         type="button"
-                        onClick={() => setActiveInd({ ...ind })}
+                        onClick={() => {
+                          setSingleAiError('');
+                          setActiveInd({ ...ind });
+                        }}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#3B1E7A] hover:bg-[#EDE9FE] rounded-lg transition-colors"
                       >
                         <Eye className="w-3.5 h-3.5" />
@@ -336,7 +519,10 @@ export function AnalysisView({
       <Modal
         open={Boolean(activeInd)}
         title={`Detail & Sunting Analisis: ${activeInd?.kode ?? ''} ${activeInd?.nama ?? ''}`}
-        onClose={() => setActiveInd(null)}
+        onClose={() => {
+          setSingleAiError('');
+          setActiveInd(null);
+        }}
         maxWidth="max-w-3xl"
       >
         {activeInd && (
@@ -362,6 +548,32 @@ export function AnalysisView({
                     : `${activeInd.perubahan > 0 ? '+' : ''}${formatNumberId(activeInd.perubahan)}`}
                 </div>
               </div>
+            </div>
+
+            {singleAiError && (
+              <div className="bg-red-50 border border-red-200 rounded-lg px-3 py-2 flex items-start gap-2 text-xs text-red-800">
+                <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                <span>{singleAiError}</span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-purple-50/70 border border-purple-100 rounded-lg px-3 py-2">
+              <span className="text-xs text-slate-600">
+                Perbarui rumusan masalah, dugaan akar masalah, dan rekomendasi khusus indikator ini dengan AI.
+              </span>
+              <button
+                type="button"
+                disabled={singleAiLoading}
+                onClick={() => void handleRunSingleAi()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#1E103D] bg-[#EAB308] rounded-lg hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap"
+              >
+                {singleAiLoading ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                {singleAiLoading ? 'Menyusun…' : 'Analisis AI Indikator Ini'}
+              </button>
             </div>
 
             <div>
