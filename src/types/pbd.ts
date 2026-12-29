@@ -2,6 +2,7 @@ export type NavSection =
   | 'dashboard'
   | 'sekolah'
   | 'rapor'
+  | 'pemetaan'
   | 'analisis'
   | 'prioritas'
   | 'rkjm'
@@ -192,6 +193,7 @@ export interface UploadRecord {
   status: 'Valid' | 'Perlu Pemetaan' | 'Gagal';
   jenis: 'rapor' | 'arkas_ref';
   issues: string[];
+  mapping?: ColumnMapping;
 }
 
 export interface ColumnMapping {

@@ -52,6 +52,7 @@ import { Sidebar } from './components/Sidebar';
 import { DashboardView } from './components/views/DashboardView';
 import { SchoolDataView } from './components/views/SchoolDataView';
 import { RaporUploadView } from './components/views/RaporUploadView';
+import { RaporMappingView } from './components/views/RaporMappingView';
 import { AnalysisView } from './components/views/AnalysisView';
 import { PrioritiesView } from './components/views/PrioritiesView';
 import { RkjmView } from './components/views/RkjmView';
@@ -69,6 +70,7 @@ const SECTION_TITLES: Record<NavSection, string> = {
   dashboard: 'Dashboard',
   sekolah: 'Data Sekolah',
   rapor: 'Rapor Pendidikan',
+  pemetaan: 'Pemetaan Rapor Pendidikan',
   analisis: 'Analisis Rapor',
   prioritas: 'Prioritas Pembenahan',
   rkjm: 'RKJM (4 Tahun)',
@@ -107,6 +109,7 @@ function mapAuthError(err: unknown): string {
 function AppContent() {
   const [section, setSection] = useState<NavSection>('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [selectedMappingUploadId, setSelectedMappingUploadId] = useState<string>('');
 
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -450,6 +453,50 @@ function AppContent() {
         ]);
       },
       `Berhasil menganalisis & menyimpan ${indicators.length} indikator dari ${uploadRecord.fileName}.`,
+    );
+  };
+
+  const handleApplyRemappedUpload = (
+    updatedRecord: UploadRecord,
+    indicators: RaporIndicator[],
+  ) => {
+    if (!user || !schoolRef.current) return;
+    const schoolId = schoolRef.current.id;
+    const analyzedAt = new Date().toISOString();
+    const updated = mutateActive((cur) => {
+      const exists = cur.uploads.some((u) => u.id === updatedRecord.id);
+      const nextUploads = exists
+        ? cur.uploads.map((u) => (u.id === updatedRecord.id ? updatedRecord : u))
+        : [updatedRecord, ...cur.uploads];
+      return {
+        ...cur,
+        indicators,
+        lastAnalyzedAt: analyzedAt,
+        uploads: nextUploads,
+        activityLogs: appendLog(
+          cur,
+          'Pemetaan Ulang Rapor',
+          `${updatedRecord.fileName} (${indicators.length} indikator, status: ${updatedRecord.status}).`,
+        ),
+      };
+    });
+    if (!updated) return;
+    queueCloudWrite(
+      async () => {
+        await savePeriodMeta(user.uid, schoolId, updated.period, updated.lastAnalyzedAt);
+        await Promise.all([
+          syncSubCollection(user.uid, schoolId, updated.period.id, 'indicators', updated.indicators),
+          syncSubCollection(user.uid, schoolId, updated.period.id, 'uploads', updated.uploads),
+          syncSubCollection(
+            user.uid,
+            schoolId,
+            updated.period.id,
+            'activityLogs',
+            updated.activityLogs,
+          ),
+        ]);
+      },
+      `Pemetaan disimpan (${updatedRecord.status} · ${indicators.length} indikator).`,
     );
   };
 
@@ -1113,6 +1160,19 @@ function AppContent() {
                   allPeriods={periods}
                   onApplyParsedIndicators={handleApplyParsedIndicators}
                   onDeleteUpload={handleDeleteUpload}
+                  onOpenMapping={(uploadId) => {
+                    setSelectedMappingUploadId(uploadId);
+                    setSection('pemetaan');
+                  }}
+                  onNavigate={setSection}
+                />
+              )}
+              {section === 'pemetaan' && (
+                <RaporMappingView
+                  data={activeData}
+                  selectedUploadId={selectedMappingUploadId}
+                  onSelectUploadId={setSelectedMappingUploadId}
+                  onApplyRemappedUpload={handleApplyRemappedUpload}
                   onNavigate={setSection}
                 />
               )}

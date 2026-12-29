@@ -12,6 +12,8 @@ import {
   normalizeCategoryFromLabel,
   parseAndValidateRows,
   parseFlexibleNumber,
+  pickPreferredSheet,
+  preservePriorityFlags,
   validateCompleteness,
 } from './pbdLogic';
 import type { PriorityItem, PeriodData, SchoolIdentity } from '../types/pbd';
@@ -268,3 +270,37 @@ test('validateCompleteness reports accurate status across workflow stages', () =
   assert.equal(checklist.find((c) => c.id === 'rapor')?.status, 'Belum Diunggah');
   assert.equal(checklist.find((c) => c.id === 'arkas')?.completed, false);
 });
+
+test('pickPreferredSheet and Kemendikbud placeholder markers avoid false mapping errors', () => {
+  const sheets = ['Panduan', 'Laporan Rapor Pendidikan', 'Lembar Kerja ARKAS', 'Rekomendasi Prioritas'];
+  assert.equal(pickPreferredSheet(sheets), 'Laporan Rapor Pendidikan');
+
+  assert.equal(parseFlexibleNumber('Data tidak tersedia'), null);
+  assert.equal(parseFlexibleNumber('Tidak mengikuti asesmen'), null);
+  assert.equal(parseFlexibleNumber('–'), null);
+  assert.equal(parseFlexibleNumber('#N/A'), null);
+  assert.equal(parseFlexibleNumber('Tidak Ada'), null);
+
+  const rows = [
+    ['No. Indikator', 'Nama Indikator', 'Capaian', 'Skor Rapor 2026', 'Skor Rapor 2025', 'Perubahan Skor dari Tahun Lalu', 'Definisi Capaian', 'Inspirasi Benahi'],
+    ['A.1', 'Kemampuan Literasi', 'Baik (75% mencapai kompetensi)', '75,2', '68,4', '+6,8', 'Deskripsi literasi', 'Gunakan buku bacaan'],
+    ['A.2', 'Kemampuan Numerasi', 'Sedang', 'Tidak tersedia', '55,0', 'Data tidak tersedia', 'Deskripsi numerasi', 'Latihan kontekstual'],
+    ['Sumber: Rapor Pendidikan 2026', '', '', '', '', '', '', ''],
+  ];
+  const { mapping, headers } = detectColumnMapping('Laporan Rapor Pendidikan', rows);
+  assert.equal(mapping.skorBerjalan, 'Skor Rapor 2026');
+  assert.equal(mapping.skorSebelumnya, 'Skor Rapor 2025');
+  assert.equal(mapping.deskripsi, 'Definisi Capaian');
+  assert.equal(mapping.rekomendasiSumber, 'Inspirasi Benahi');
+
+  const parsed = parseAndValidateRows(rows, headers, mapping);
+  assert.equal(parsed.indicators.length, 2);
+  assert.equal(parsed.errorCount, 0);
+
+  const merged = preservePriorityFlags(parsed.indicators, [
+    { ...parsed.indicators[1], isPrioritas: true },
+  ]);
+  assert.equal(merged[0].isPrioritas, false);
+  assert.equal(merged[1].isPrioritas, true);
+});
+

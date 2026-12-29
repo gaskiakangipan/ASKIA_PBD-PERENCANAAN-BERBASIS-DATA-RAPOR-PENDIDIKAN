@@ -75,13 +75,45 @@ export function sanitizeId(raw: string, fallbackPrefix = 'item'): string {
  * Parse numeric values robustly across Indonesian & English Excel formats
  * (e.g., "72,45", "72.45", "1.234,56", 72.45, "—", "").
  */
+const MISSING_NUMERIC_MARKERS = [
+  '-',
+  '–',
+  '−',
+  '—',
+  'n/a',
+  '#n/a',
+  'na',
+  '#value!',
+  '#ref!',
+  'null',
+  'nihil',
+  'kosong',
+  'tidak ada',
+  'tidak tersedia',
+  'tidak mengikuti',
+  'tidak relevan',
+  'tidak berlaku',
+  'belum tersedia',
+  'belum ada',
+  'belum mengikuti',
+  'satuan pendidikan anda tidak',
+  'data tidak',
+];
+
 export function parseFlexibleNumber(val: unknown): number | null {
   if (val === null || val === undefined) return null;
   if (typeof val === 'number') {
     return Number.isFinite(val) ? val : null;
   }
   const str = String(val).trim();
-  if (!str || str === '-' || str === '—' || str.toLowerCase() === 'n/a' || str.toLowerCase() === 'tidak tersedia') {
+  if (!str) return null;
+  const lower = str.toLowerCase();
+  if (MISSING_NUMERIC_MARKERS.some((m) => lower === m || (m.length >= 8 && lower.includes(m)))) {
+    return null;
+  }
+  // Ignore plain descriptive sentences that clearly aren't numeric values
+  const strippedLetters = lower.replace(/rp\.?|persen|poin|skor|%/g, '').trim();
+  if (/[a-z]{3,}/.test(strippedLetters)) {
     return null;
   }
   // Remove currency prefixes or % suffix
@@ -106,6 +138,33 @@ export function parseFlexibleNumber(val: unknown): number | null {
   }
   const parsed = Number(normalized);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Pick the most suitable worksheet from a multi-sheet Rapor Pendidikan workbook,
+ * favoring official report/summary sheets while avoiding guide/template/cover tabs.
+ */
+export function pickPreferredSheet(sheetNames: string[]): string {
+  if (!sheetNames.length) return '';
+  let best = sheetNames[0];
+  let bestScore = -999;
+
+  for (const name of sheetNames) {
+    const lower = name.toLowerCase();
+    let score = 0;
+    if (/laporan\s*rapor|rapor\s*pendidikan|ringkasan\s*rapor/.test(lower)) score += 30;
+    else if (/rapor|ringkasan|capaian|indikator/.test(lower)) score += 18;
+    else if (/data/.test(lower)) score += 8;
+
+    if (/panduan|petunjuk|cover|sampul|glosarium|definisi|daftar\s*isi|readme/.test(lower)) score -= 40;
+    if (/arkas|rkt|rkjm|penganggaran|anggaran|lembar\s*kerja|rekomendasi\s*prioritas/.test(lower)) score -= 12;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = name;
+    }
+  }
+  return best;
 }
 
 /**
@@ -294,9 +353,10 @@ export function detectColumnMapping(
     return s || `Kolom ${idx + 1}`;
   });
 
-  const findHeader = (matchers: string[], exclude: string[] = []): string => {
+  const findHeader = (matchers: string[], exclude: string[] = [], taken?: Set<string>): string => {
     for (const m of matchers) {
       const found = rawHeaders.find((h) => {
+        if (taken && taken.has(h)) return false;
         const lower = h.toLowerCase();
         return lower.includes(m) && !exclude.some((ex) => lower.includes(ex));
       });
@@ -305,27 +365,94 @@ export function detectColumnMapping(
     return '';
   };
 
-  const kode = findHeader(['kode indikator', 'nomor indikator', 'no. indikator', 'kode', 'id indikator']);
-  const nama = findHeader(['nama indikator', 'indikator', 'aspek'], ['kode', 'nomor', 'skor', 'capaian', 'label', 'definisi', 'deskripsi']);
-  const dimensi = findHeader(['dimensi', 'standar', 'kategori indikator', 'pilar']);
-  const capaianLabel = findHeader(['label capaian', 'capaian tahun berjalan', 'capaian', 'kategori capaian', 'predikat', 'status capaian', 'kategori']);
-  const skorBerjalan = findHeader(
-    ['skor tahun berjalan', 'skor 2026', 'skor 2025', 'skor tahun ini', 'skor saat ini', 'nilai tahun berjalan', 'skor akhir', 'skor'],
-    ['sebelum', 'lalu', '2024', '2023', 'perubahan', 'selisih', 'delta'],
-  );
-  const skorSebelumnya = findHeader([
-    'skor tahun sebelumnya',
-    'skor tahun lalu',
-    'skor sebelumnya',
-    'nilai tahun sebelumnya',
-    'nilai tahun lalu',
-    'skor 2025',
-    'skor 2024',
-    'tahun lalu',
-    'sebelumnya',
+  // Detect columns containing year numbers (e.g. "Skor Rapor 2026" vs "Skor Rapor 2025")
+  const scoreExcludeCommon = [
+    'perubahan',
+    'selisih',
+    'delta',
+    'kenaikan',
+    'penurunan',
+    'rentang',
+    'dari tahun lalu',
+    'peringkat',
+    'kuartil',
+    'persentil',
+    'label',
+    'definisi',
+    'deskripsi',
+    'warna',
+    'status',
+    'sumber',
+    'inspirasi',
+    'rekomendasi',
+  ];
+
+  const takenScoreCols = new Set<string>();
+  const kode = findHeader([
+    'kode indikator',
+    'no. indikator',
+    'nomor indikator',
+    'kode',
+    'id indikator',
+    'no indikator',
   ]);
-  const deskripsi = findHeader(['definisi', 'deskripsi', 'penjelasan', 'uraian indikator', 'makna']);
-  const rekomendasiSumber = findHeader(['rekomendasi', 'inspirasi benahi', 'kegiatan benahi', 'benahi']);
+  const nama = findHeader(
+    ['nama indikator', 'indikator prioritas', 'indikator', 'aspek'],
+    ['kode', 'nomor', 'no.', 'skor', 'capaian', 'label', 'definisi', 'deskripsi', 'rekomendasi', 'inspirasi', 'kegiatan'],
+  );
+  const dimensi = findHeader(['dimensi', 'standar', 'kategori indikator', 'pilar', 'sub indikator']);
+  const capaianLabel = findHeader(
+    ['label capaian', 'capaian tahun berjalan', 'kategori capaian', 'predikat', 'status capaian', 'capaian', 'kategori'],
+    ['definisi', 'deskripsi', 'skor', 'perubahan', 'rentang', 'inspirasi', 'rekomendasi'],
+  );
+
+  // Pick newest year score column first for skorBerjalan
+  let skorBerjalan = '';
+  const yearScoreCols = rawHeaders
+    .map((h) => {
+      const lower = h.toLowerCase();
+      if (!/(skor|nilai|capaian)/.test(lower)) return null;
+      if (scoreExcludeCommon.some((ex) => lower.includes(ex))) return null;
+      if (/(sebelum|lalu)/.test(lower)) return null;
+      const yearMatch = lower.match(/\b(202[0-9])\b/);
+      return { header: h, year: yearMatch ? Number(yearMatch[1]) : 0 };
+    })
+    .filter((x): x is { header: string; year: number } => x !== null)
+    .sort((a, b) => b.year - a.year);
+
+  if (yearScoreCols.length > 0 && yearScoreCols[0].year > 0) {
+    skorBerjalan = yearScoreCols[0].header;
+  } else {
+    skorBerjalan = findHeader(
+      ['skor tahun berjalan', 'skor rapor', 'skor tahun ini', 'skor saat ini', 'nilai tahun berjalan', 'skor akhir', 'skor'],
+      [...scoreExcludeCommon, 'sebelum', 'lalu', '2022', '2023', '2024'],
+    );
+  }
+  if (skorBerjalan) takenScoreCols.add(skorBerjalan);
+
+  // Pick previous year score column without colliding with skorBerjalan
+  let skorSebelumnya = '';
+  const prevByYear = yearScoreCols.find((x) => !takenScoreCols.has(x.header) && x.year > 0);
+  if (prevByYear) {
+    skorSebelumnya = prevByYear.header;
+  } else {
+    skorSebelumnya = findHeader(
+      [
+        'skor tahun sebelumnya',
+        'skor tahun lalu',
+        'skor sebelumnya',
+        'nilai tahun sebelumnya',
+        'nilai tahun lalu',
+        'tahun lalu',
+        'sebelumnya',
+      ],
+      scoreExcludeCommon,
+      takenScoreCols,
+    );
+  }
+
+  const deskripsi = findHeader(['definisi capaian', 'definisi', 'deskripsi', 'penjelasan', 'uraian indikator', 'makna']);
+  const rekomendasiSumber = findHeader(['inspirasi benahi', 'rekomendasi', 'kegiatan benahi', 'benahi']);
 
   return {
     headers: rawHeaders,
@@ -350,6 +477,25 @@ export interface ValidationResult {
   warningCount: number;
   errorCount: number;
   issues: string[];
+  errorIssues: string[];
+  warningIssues: string[];
+}
+
+function isFootnoteRow(nama: string): boolean {
+  const lower = nama.trim().toLowerCase();
+  if (!lower) return true;
+  if (
+    lower.startsWith('sumber:') ||
+    lower.startsWith('catatan:') ||
+    lower.startsWith('keterangan:') ||
+    lower.startsWith('*)') ||
+    lower.startsWith('disclaimer:') ||
+    lower === 'nama indikator' ||
+    lower === 'indikator'
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function parseAndValidateRows(
@@ -367,10 +513,19 @@ export function parseAndValidateRows(
   const idxDesk = colIndex(mapping.deskripsi);
   const idxRekom = colIndex(mapping.rekomendasiSumber);
 
-  const issues: string[] = [];
+  const errorIssues: string[] = [];
+  const warningIssues: string[] = [];
   if (idxNama === -1) {
-    issues.push('Kolom Nama Indikator belum dipetakan.');
-    return { indicators: [], validCount: 0, warningCount: 0, errorCount: 1, issues };
+    errorIssues.push('Kolom Nama Indikator belum dipetakan.');
+    return {
+      indicators: [],
+      validCount: 0,
+      warningCount: 0,
+      errorCount: 1,
+      issues: errorIssues,
+      errorIssues,
+      warningIssues,
+    };
   }
 
   const indicators: RaporIndicator[] = [];
@@ -381,7 +536,7 @@ export function parseAndValidateRows(
   for (let r = mapping.headerRow + 1; r < rows.length; r++) {
     const row = rows[r] || [];
     const nama = String(row[idxNama] ?? '').trim();
-    if (!nama) continue;
+    if (!nama || isFootnoteRow(nama)) continue;
 
     const rawKode = idxKode >= 0 ? String(row[idxKode] ?? '').trim() : '';
     const kode = rawKode || `IND.${indicators.length + 1}`;
@@ -389,7 +544,7 @@ export function parseAndValidateRows(
 
     if (seenCodes.has(codeKey)) {
       warningCount++;
-      issues.push(`Baris ${r + 1}: Indikator duplikat terdeteksi (${kode} – ${nama}).`);
+      warningIssues.push(`Baris ${r + 1}: Indikator duplikat terdeteksi (${kode} – ${nama}).`);
       continue;
     }
     seenCodes.add(codeKey);
@@ -402,19 +557,39 @@ export function parseAndValidateRows(
     const skorBerjalan = parseFlexibleNumber(rawNow);
     const skorSebelumnya = parseFlexibleNumber(rawPrev);
 
-    if (idxSkorNow >= 0 && rawNow !== null && String(rawNow).trim() !== '' && skorBerjalan === null) {
+    const rawNowStr = String(rawNow ?? '').trim();
+    const rawNowLower = rawNowStr.toLowerCase();
+    const isKnownMissingNow =
+      !rawNowStr ||
+      MISSING_NUMERIC_MARKERS.some(
+        (m) => rawNowLower === m || (m.length >= 8 && rawNowLower.includes(m)),
+      );
+
+    if (idxSkorNow >= 0 && rawNowStr && !isKnownMissingNow && skorBerjalan === null) {
       errorCount++;
-      issues.push(`Baris ${r + 1} (${kode}): Format skor tahun berjalan "${String(rawNow)}" tidak valid.`);
+      errorIssues.push(
+        `Baris ${r + 1} (${kode}): Kolom skor berjalan berisi teks "${rawNowStr.slice(0, 48)}" — periksa pemetaan kolom Skor Tahun Berjalan.`,
+      );
     }
-    if (idxSkorPrev >= 0 && rawPrev !== null && String(rawPrev).trim() !== '' && skorSebelumnya === null) {
+
+    const rawPrevStr = String(rawPrev ?? '').trim();
+    const rawPrevLower = rawPrevStr.toLowerCase();
+    const isKnownMissingPrev =
+      !rawPrevStr ||
+      MISSING_NUMERIC_MARKERS.some(
+        (m) => rawPrevLower === m || (m.length >= 8 && rawPrevLower.includes(m)),
+      );
+    if (idxSkorPrev >= 0 && rawPrevStr && !isKnownMissingPrev && skorSebelumnya === null) {
       warningCount++;
-      issues.push(`Baris ${r + 1} (${kode}): Format skor tahun sebelumnya "${String(rawPrev)}" tidak valid.`);
+      warningIssues.push(
+        `Baris ${r + 1} (${kode}): Kolom skor sebelumnya berisi teks "${rawPrevStr.slice(0, 48)}" — diperlakukan sebagai data tidak tersedia.`,
+      );
     }
 
     const kategori = normalizeCategoryFromLabel(capaianLabel);
     if (!capaianLabel) {
       warningCount++;
-      issues.push(`Baris ${r + 1} (${kode}): Label capaian resmi kosong (kategori diset Belum Tersedia).`);
+      warningIssues.push(`Baris ${r + 1} (${kode}): Label capaian resmi kosong (kategori diset Belum Tersedia).`);
     }
 
     const deskripsi = idxDesk >= 0 ? String(row[idxDesk] ?? '').trim() : '';
@@ -473,13 +648,34 @@ export function parseAndValidateRows(
     });
   }
 
+  const combinedIssues = [...errorIssues, ...warningIssues].slice(0, 60);
   return {
     indicators,
     validCount: indicators.length,
     warningCount,
     errorCount,
-    issues: issues.slice(0, 40),
+    issues: combinedIssues,
+    errorIssues: errorIssues.slice(0, 40),
+    warningIssues: warningIssues.slice(0, 40),
   };
+}
+
+/**
+ * Preserve user-selected priority flags when re-mapping an already-analyzed Rapor Pendidikan file.
+ */
+export function preservePriorityFlags(
+  nextIndicators: RaporIndicator[],
+  existingIndicators: RaporIndicator[],
+): RaporIndicator[] {
+  const prioCodes = new Set(
+    existingIndicators
+      .filter((i) => i.isPrioritas)
+      .map((i) => i.kode.trim().toUpperCase()),
+  );
+  if (prioCodes.size === 0) return nextIndicators;
+  return nextIndicators.map((ind) =>
+    prioCodes.has(ind.kode.trim().toUpperCase()) ? { ...ind, isPrioritas: true } : ind,
+  );
 }
 
 /**

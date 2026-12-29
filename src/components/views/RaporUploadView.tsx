@@ -2,7 +2,9 @@ import React, { useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
+  Columns3,
   Download,
   Eye,
   FileSpreadsheet,
@@ -22,6 +24,7 @@ import {
   formatFileSize,
   formatNumberId,
   parseAndValidateRows,
+  pickPreferredSheet,
 } from '../../lib/pbdLogic';
 import {
   deleteOriginalWorkbook,
@@ -37,12 +40,14 @@ export function RaporUploadView({
   allPeriods,
   onApplyParsedIndicators,
   onDeleteUpload,
+  onOpenMapping,
   onNavigate,
 }: {
   data: PeriodData;
   allPeriods: PeriodData[];
   onApplyParsedIndicators: (indicators: RaporIndicator[], uploadRecord: UploadRecord) => void;
   onDeleteUpload: (uploadId: string) => void;
+  onOpenMapping: (uploadId: string) => void;
   onNavigate: (sec: NavSection) => void;
 }) {
   const [dragging, setDragging] = useState(false);
@@ -82,10 +87,8 @@ export function RaporUploadView({
       setWorkbook(wb);
       setPendingFile({ id: uploadId, name: file.name, size: file.size, buffer });
 
-      // Pick best sheet containing indicator keywords
-      const preferred =
-        wb.SheetNames.find((s) => /rapor|ringkasan|indikator|data|capaian/i.test(s)) ||
-        wb.SheetNames[0];
+      // Pick best sheet containing indicator keywords while avoiding guide/template sheets
+      const preferred = pickPreferredSheet(wb.SheetNames);
       loadSheet(wb, preferred);
     } catch (err) {
       setErrorMsg(
@@ -132,6 +135,7 @@ export function RaporUploadView({
       status,
       jenis: 'rapor',
       issues: validation.issues,
+      mapping: mapping ?? undefined,
     };
 
     onApplyParsedIndicators(validation.indicators, record);
@@ -139,7 +143,11 @@ export function RaporUploadView({
     setPendingFile(null);
     setMapping(null);
     setSheetRows([]);
-    onNavigate('analisis');
+    if (status === 'Perlu Pemetaan') {
+      onOpenMapping(record.id);
+    } else {
+      onNavigate('analisis');
+    }
   };
 
   const handleDownloadOriginal = async (rec: UploadRecord) => {
@@ -243,7 +251,7 @@ export function RaporUploadView({
           <ol className="text-xs text-slate-600 space-y-2 list-decimal list-inside leading-relaxed">
             <li>Unduh file Rapor Pendidikan resmi sekolah Anda dalam format Excel (.xlsx/.xls).</li>
             <li>Unggah file tanpa perlu menghapus judul atas atau mengubah nama sheet.</li>
-            <li>Periksa hasil pemetaan kolom otomatis (Anda dapat menyesuaikan jika diperlukan).</li>
+            <li>Periksa hasil pemetaan kolom otomatis (dapat disesuaikan kapan saja melalui menu <strong>Pemetaan Rapor</strong>).</li>
             <li>Tekan <strong>Analisis Rapor Pendidikan</strong> untuk menghitung capaian dan tren.</li>
           </ol>
           <p className="text-[11px] text-slate-500 pt-2 border-t border-slate-100">
@@ -412,9 +420,48 @@ export function RaporUploadView({
         </div>
       )}
 
+      {/* Actionable alert when an uploaded file still needs mapping */}
+      {data.uploads.some((u) => u.jenis === 'rapor' && (u.status === 'Perlu Pemetaan' || u.status === 'Gagal')) && (
+        <div className="bg-amber-50 border border-amber-300 rounded-xl px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs sm:text-sm text-amber-950">
+            <AlertTriangle className="w-4 h-4 text-amber-700 mt-0.5 shrink-0" />
+            <p className="leading-relaxed">
+              Terdapat file unggahan dengan status <strong>Perlu Pemetaan</strong>. Buka menu{' '}
+              <strong>Pemetaan Rapor Pendidikan</strong> untuk memeriksa kolom skor dan baris header sehingga status berubah menjadi Valid.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const first = data.uploads.find(
+                (u) => u.jenis === 'rapor' && (u.status === 'Perlu Pemetaan' || u.status === 'Gagal'),
+              );
+              if (first) onOpenMapping(first.id);
+              else onNavigate('pemetaan');
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#3B1E7A] text-white text-xs font-semibold rounded-lg hover:bg-[#281259] whitespace-nowrap self-start sm:self-center shrink-0"
+          >
+            <Columns3 className="w-3.5 h-3.5" />
+            Buka Pemetaan Rapor
+          </button>
+        </div>
+      )}
+
       {/* Riwayat Unggahan */}
       <div className="bg-white border border-slate-200 rounded-xl p-5">
-        <h3 className="text-sm font-bold text-[#0F172A] mb-4">Riwayat Unggahan File</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+          <h3 className="text-sm font-bold text-[#0F172A]">Riwayat Unggahan File</h3>
+          {data.uploads.some((u) => u.jenis === 'rapor') && (
+            <button
+              type="button"
+              onClick={() => onNavigate('pemetaan')}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#6D28D9] hover:text-[#3B1E7A] underline"
+            >
+              <Columns3 className="w-3.5 h-3.5" />
+              Kelola Pemetaan Kolom
+            </button>
+          )}
+        </div>
         {data.uploads.length === 0 ? (
           <p className="text-sm text-slate-500">Belum ada file Rapor Pendidikan yang diunggah.</p>
         ) : (
@@ -448,8 +495,11 @@ export function RaporUploadView({
                       {rec.validCount}
                     </td>
                     <td className="py-3 pr-4 whitespace-nowrap">
-                      <span
-                        className={`inline-flex items-center gap-1 text-xs font-semibold ${
+                      <button
+                        type="button"
+                        onClick={() => onOpenMapping(rec.id)}
+                        title="Klik untuk membuka Pemetaan Rapor Pendidikan"
+                        className={`inline-flex items-center gap-1 text-xs font-semibold hover:underline ${
                           rec.status === 'Valid'
                             ? 'text-emerald-700'
                             : rec.status === 'Perlu Pemetaan'
@@ -457,16 +507,37 @@ export function RaporUploadView({
                             : 'text-red-700'
                         }`}
                       >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        {rec.status === 'Valid' ? (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        ) : rec.status === 'Perlu Pemetaan' ? (
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                        ) : (
+                          <AlertCircle className="w-3.5 h-3.5" />
+                        )}
                         {rec.status}
-                      </span>
+                      </button>
                     </td>
                     <td className="py-3 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
                         <button
                           type="button"
+                          onClick={() => onOpenMapping(rec.id)}
+                          aria-label={`Sesuaikan pemetaan ${rec.fileName}`}
+                          title="Sesuaikan pemetaan kolom"
+                          className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold rounded-lg transition-colors ${
+                            rec.status === 'Perlu Pemetaan' || rec.status === 'Gagal'
+                              ? 'bg-amber-100 text-amber-900 hover:bg-amber-200'
+                              : 'text-[#3B1E7A] hover:bg-[#EDE9FE]'
+                          }`}
+                        >
+                          <Columns3 className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Pemetaan</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => setPreviewUpload(rec)}
                           aria-label={`Lihat rincian ${rec.fileName}`}
+                          title="Lihat rincian validasi"
                           className="p-1.5 text-slate-600 hover:text-[#3B1E7A] hover:bg-slate-100 rounded-lg"
                         >
                           <Eye className="w-4 h-4" />
@@ -475,6 +546,7 @@ export function RaporUploadView({
                           type="button"
                           onClick={() => void handleDownloadOriginal(rec)}
                           aria-label={`Unduh file asli ${rec.fileName}`}
+                          title="Unduh file asli"
                           className="p-1.5 text-slate-600 hover:text-[#3B1E7A] hover:bg-slate-100 rounded-lg"
                         >
                           <Download className="w-4 h-4" />
@@ -483,6 +555,7 @@ export function RaporUploadView({
                           type="button"
                           onClick={() => setDeleteTarget(rec)}
                           aria-label={`Hapus riwayat ${rec.fileName}`}
+                          title="Hapus riwayat"
                           className="p-1.5 text-slate-500 hover:text-red-700 hover:bg-red-50 rounded-lg"
                         >
                           <Trash2 className="w-4 h-4" />
