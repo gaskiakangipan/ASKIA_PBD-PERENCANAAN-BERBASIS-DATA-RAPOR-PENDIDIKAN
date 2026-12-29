@@ -1,0 +1,124 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profil akun pengguna ASKIA PBD dan peran RBAC",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "role": { "type": "string", "enum": ["admin", "kepala_sekolah", "tim_pengembang", "operator"] },
+        "activeSchoolId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "School": {
+      "title": "School",
+      "description": "Identitas satuan pendidikan pemilik data perencanaan",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "nama": { "type": "string", "maxLength": 200 },
+        "npsn": { "type": "string", "maxLength": 20 },
+        "nss": { "type": "string", "maxLength": 30 },
+        "jenjang": { "type": "string", "maxLength": 30 },
+        "status": { "type": "string", "maxLength": 30 },
+        "alamat": { "type": "string", "maxLength": 300 },
+        "desa": { "type": "string", "maxLength": 100 },
+        "kecamatan": { "type": "string", "maxLength": 100 },
+        "kabupaten": { "type": "string", "maxLength": 100 },
+        "provinsi": { "type": "string", "maxLength": 100 },
+        "kodePos": { "type": "string", "maxLength": 15 },
+        "kepalaSekolah": { "type": "string", "maxLength": 150 },
+        "nipKepalaSekolah": { "type": "string", "maxLength": 40 },
+        "ketuaTps": { "type": "string", "maxLength": 150 },
+        "email": { "type": "string", "maxLength": 160 },
+        "telepon": { "type": "string", "maxLength": 40 },
+        "logoUrl": { "type": "string", "maxLength": 300000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "nama", "npsn", "jenjang", "status", "createdAt", "updatedAt"]
+    },
+    "PlanningPeriod": {
+      "title": "PlanningPeriod",
+      "description": "Periode perencanaan sekolah 4 tahun RKJM dan tahun anggaran aktif",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "schoolId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "label": { "type": "string", "maxLength": 100 },
+        "tahunPelajaran": { "type": "string", "maxLength": 30 },
+        "tahunAnggaran": { "type": "integer" },
+        "paguAnggaran": { "type": "number" },
+        "rkjmYears": { "type": "array" },
+        "archived": { "type": "boolean" },
+        "docSettings": { "type": "object" },
+        "docNarratives": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "schoolId", "ownerId", "label", "tahunAnggaran", "paguAnggaran", "archived", "createdAt", "updatedAt"]
+    },
+    "PeriodWorkspaceSnapshot": {
+      "title": "PeriodWorkspaceSnapshot",
+      "description": "Snapshot data dokumen perencanaan dalam satu periode (atau subkoleksi per indikator/program)",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "schoolId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "periodId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "payload": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "schoolId", "periodId", "payload", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Profil pengguna privat (PII terisolasi)"
+    },
+    "/schools/{schoolId}": {
+      "schema": { "$ref": "School" },
+      "description": "Identitas satuan pendidikan"
+    },
+    "/schools/{schoolId}/periods/{periodId}": {
+      "schema": { "$ref": "PlanningPeriod" },
+      "description": "Periode perencanaan sekolah"
+    },
+    "/schools/{schoolId}/periods/{periodId}/indicators/{indicatorId}": {
+      "schema": { "$ref": "PeriodWorkspaceSnapshot" },
+      "description": "Indikator hasil baca dan analisis Rapor Pendidikan"
+    },
+    "/schools/{schoolId}/periods/{periodId}/priorities/{priorityId}": {
+      "schema": { "$ref": "PeriodWorkspaceSnapshot" },
+      "description": "Daftar prioritas pembenahan sekolah"
+    },
+    "/schools/{schoolId}/periods/{periodId}/rkjm/{programId}": {
+      "schema": { "$ref": "PeriodWorkspaceSnapshot" },
+      "description": "Program dan kegiatan RKJM 4 tahun"
+    },
+    "/schools/{schoolId}/periods/{periodId}/rkt/{activityId}": {
+      "schema": { "$ref": "PeriodWorkspaceSnapshot" },
+      "description": "Kegiatan RKT/RKJP dan monitoring pelaksanaan"
+    },
+    "/schools/{schoolId}/periods/{periodId}/arkas/{itemId}": {
+      "schema": { "$ref": "PeriodWorkspaceSnapshot" },
+      "description": "Rincian belanja lembar kerja ARKAS"
+    },
+    "/schools/{schoolId}/periods/{periodId}/uploads/{uploadId}": {
+      "schema": { "$ref": "PeriodWorkspaceSnapshot" },
+      "description": "Metadata riwayat unggahan Rapor Pendidikan dan referensi ARKAS"
+    },
+    "/schools/{schoolId}/periods/{periodId}/activityLogs/{logId}": {
+      "schema": { "$ref": "PeriodWorkspaceSnapshot" },
+      "description": "Riwayat aktivitas perubahan data sekolah"
+    }
+  }
+}

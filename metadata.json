@@ -1,0 +1,6 @@
+{
+  "name": "ASKIA PBD – Generator Perencanaan Berbasis Data",
+  "description": "Dari Rapor Pendidikan Menjadi Perencanaan dan Penganggaran Sekolah yang Tepat Sasaran. Sistem terintegrasi analisis Rapor Pendidikan Excel, prioritas pembenahan, RKJM 4 tahun, RKT/RKJP, lembar kerja ARKAS, dan Dokumen PBD lengkap.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
