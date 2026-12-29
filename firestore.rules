@@ -85,7 +85,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'schoolId', 'ownerId', 'label', 'tahunPelajaran', 'tahunAnggaran',
           'paguAnggaran', 'rkjmYears', 'archived', 'docSettings', 'docNarratives',
-          'createdAt', 'updatedAt'
+          'lastAnalyzedAt', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && isValidId(data.id) &&
         data.schoolId is string && isValidId(data.schoolId) &&
@@ -97,7 +97,8 @@ service cloud.firestore {
         data.archived is bool &&
         (!('rkjmYears' in data) || (data.rkjmYears is list && data.rkjmYears.size() <= 6 && (data.rkjmYears.size() == 0 || data.rkjmYears[0] is number))) &&
         (!('docSettings' in data) || data.docSettings is map) &&
-        (!('docNarratives' in data) || data.docNarratives is map);
+        (!('docNarratives' in data) || data.docNarratives is map) &&
+        (!('lastAnalyzedAt' in data) || (data.lastAnalyzedAt is string && data.lastAnalyzedAt.size() <= 60));
     }
 
     function isValidScopedItem(data, schoolId, periodId) {
@@ -203,30 +204,31 @@ service cloud.firestore {
               incoming().updatedAt == request.time &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'label', 'tahunPelajaran', 'tahunAnggaran', 'paguAnggaran',
-                'rkjmYears', 'archived', 'docSettings', 'docNarratives', 'updatedAt'
+                'rkjmYears', 'archived', 'docSettings', 'docNarratives',
+                'lastAnalyzedAt', 'updatedAt'
               ])
             )
           );
         allow delete: if isValidId(schoolId) && isValidId(periodId) && isVerified() &&
           (existing().ownerId == request.auth.uid && isSchoolOwner(schoolId) || isAdmin());
 
-        // Scoped Period Subcollections (indicators, priorities, rkjm, rkt, arkas, uploads, activityLogs)
+        // Scoped Period Subcollections (indicators, priorities, rkjm, rkt, arkas, arkasRefs, uploads, activityLogs)
         match /{subCol}/{itemId} {
           allow get: if isValidId(schoolId) && isValidId(periodId) && isValidId(itemId) &&
-            subCol in ['indicators', 'priorities', 'rkjm', 'rkt', 'arkas', 'uploads', 'activityLogs'] &&
+            subCol in ['indicators', 'priorities', 'rkjm', 'rkt', 'arkas', 'arkasRefs', 'uploads', 'activityLogs'] &&
             (isSchoolOwner(schoolId) || isAdmin());
           allow list: if isSignedIn() &&
-            subCol in ['indicators', 'priorities', 'rkjm', 'rkt', 'arkas', 'uploads', 'activityLogs'] &&
+            subCol in ['indicators', 'priorities', 'rkjm', 'rkt', 'arkas', 'arkasRefs', 'uploads', 'activityLogs'] &&
             (existing().ownerId == request.auth.uid || isAdmin());
           allow create: if isValidId(schoolId) && isValidId(periodId) && isValidId(itemId) &&
-            subCol in ['indicators', 'priorities', 'rkjm', 'rkt', 'arkas', 'uploads', 'activityLogs'] &&
+            subCol in ['indicators', 'priorities', 'rkjm', 'rkt', 'arkas', 'arkasRefs', 'uploads', 'activityLogs'] &&
             isVerified() &&
             isValidScopedItem(incoming(), schoolId, periodId) &&
             incoming().ownerId == request.auth.uid &&
             isSchoolOwner(schoolId) &&
             incoming().updatedAt == request.time;
           allow update: if isValidId(schoolId) && isValidId(periodId) && isValidId(itemId) &&
-            subCol in ['indicators', 'priorities', 'rkjm', 'rkt', 'arkas', 'uploads', 'activityLogs'] &&
+            subCol in ['indicators', 'priorities', 'rkjm', 'rkt', 'arkas', 'arkasRefs', 'uploads', 'activityLogs'] &&
             isVerified() &&
             isValidScopedItem(incoming(), schoolId, periodId) &&
             (
@@ -242,7 +244,7 @@ service cloud.firestore {
               )
             );
           allow delete: if isValidId(schoolId) && isValidId(periodId) && isValidId(itemId) &&
-            subCol in ['indicators', 'priorities', 'rkjm', 'rkt', 'arkas', 'uploads', 'activityLogs'] &&
+            subCol in ['indicators', 'priorities', 'rkjm', 'rkt', 'arkas', 'arkasRefs', 'uploads', 'activityLogs'] &&
             isVerified() &&
             (existing().ownerId == request.auth.uid && isSchoolOwner(schoolId) || isAdmin());
         }

@@ -20,6 +20,7 @@ export function SchoolDataView({
     period.rkjmYears.length === 4 ? period.rkjmYears : [2027, 2028, 2029, 2030],
   );
   const [savedToast, setSavedToast] = useState(false);
+  const [logoError, setLogoError] = useState('');
 
   useEffect(() => {
     setForm(school);
@@ -31,16 +32,51 @@ export function SchoolDataView({
 
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    if (file.size > 1024 * 1024) {
+    setLogoError('');
+    if (!file.type.startsWith('image/')) {
+      setLogoError('Format file logo harus berupa gambar (PNG, JPG, atau WebP).');
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setLogoError('Ukuran file logo terlalu besar (maks. 5 MB sebelum kompresi otomatis).');
       return;
     }
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setForm((prev) => ({ ...prev, logoUrl: reader.result as string }));
-      }
+      if (typeof reader.result !== 'string') return;
+      const img = new Image();
+      img.onload = () => {
+        const MAX_DIM = 256;
+        const scale = Math.min(1, MAX_DIM / Math.max(img.width, img.height));
+        const width = Math.max(1, Math.round(img.width * scale));
+        const height = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          setLogoError('Gagal memproses gambar logo.');
+          return;
+        }
+        ctx.clearRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        const compressed = canvas.toDataURL('image/png');
+        const finalUrl =
+          compressed.length <= 280000 ? compressed : canvas.toDataURL('image/jpeg', 0.82);
+        if (finalUrl.length > 290000) {
+          setLogoError('Gambar logo masih terlalu besar setelah kompresi. Gunakan gambar lebih sederhana.');
+          return;
+        }
+        setForm((prev) => ({ ...prev, logoUrl: finalUrl }));
+      };
+      img.onerror = () => {
+        setLogoError('File gambar logo tidak dapat dibaca.');
+      };
+      img.src = reader.result;
     };
+    reader.onerror = () => setLogoError('Gagal membaca file logo.');
     reader.readAsDataURL(file);
   };
 
@@ -104,8 +140,11 @@ export function SchoolDataView({
           <div className="space-y-2">
             <h3 className="text-sm font-bold text-[#0F172A]">Logo Satuan Pendidikan</h3>
             <p className="text-xs text-slate-500">
-              Format PNG/JPG (disarankan rasio persegi, maks. 1 MB).
+              Format PNG/JPG/WebP (otomatis dikompres agar tersimpan aman di cloud).
             </p>
+            {logoError && (
+              <p className="text-xs font-medium text-red-700">{logoError}</p>
+            )}
             <div className="flex flex-wrap items-center gap-2">
               <label className="inline-flex items-center gap-2 px-3 py-1.5 bg-[#EDE9FE] text-[#3B1E7A] text-xs font-semibold rounded-lg hover:bg-purple-200/80 cursor-pointer transition-colors">
                 <Upload className="w-3.5 h-3.5" />

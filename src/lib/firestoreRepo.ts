@@ -20,14 +20,34 @@ import type {
 } from '../types/pbd';
 import { sanitizeId } from './pbdLogic';
 
-type SubColName =
+export type SubColName =
   | 'indicators'
   | 'priorities'
   | 'rkjm'
   | 'rkt'
   | 'arkas'
+  | 'arkasRefs'
   | 'uploads'
   | 'activityLogs';
+
+const ALL_SUBCOLS: SubColName[] = [
+  'indicators',
+  'priorities',
+  'rkjm',
+  'rkt',
+  'arkas',
+  'arkasRefs',
+  'uploads',
+  'activityLogs',
+];
+
+/**
+ * Remove undefined properties recursively because Firestore rejects `undefined` values
+ * inside maps/objects/arrays.
+ */
+function stripUndefined<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
 
 export async function ensureUserProfile(
   uid: string,
@@ -95,11 +115,14 @@ export async function loadUserSchools(uid: string): Promise<SchoolIdentity[]> {
 }
 
 export async function saveSchool(uid: string, school: SchoolIdentity): Promise<SchoolIdentity> {
-  const safeId = sanitizeId(school.id || `school-${uid.slice(0, 8)}`, 'school');
+  const safeId = sanitizeId(school.id || `school-${uid.slice(0, 12)}`, 'school');
   const path = `schools/${safeId}`;
   try {
     const ref = doc(db, 'schools', safeId);
     const snap = await getDoc(ref);
+    const safeLogo =
+      (school.logoUrl || '').length <= 295000 ? school.logoUrl || '' : '';
+
     const baseFields = {
       id: safeId,
       ownerId: uid,
@@ -119,20 +142,15 @@ export async function saveSchool(uid: string, school: SchoolIdentity): Promise<S
       ketuaTps: (school.ketuaTps || '').slice(0, 150),
       email: (school.email || '').slice(0, 160),
       telepon: (school.telepon || '').slice(0, 40),
-      // Skip storing huge base64 strings exceeding Firestore rules maxLength
-      logoUrl: (school.logoUrl || '').length <= 290000 ? school.logoUrl || '' : '',
+      logoUrl: safeLogo,
     };
 
     if (snap.exists()) {
-      await setDoc(
-        ref,
-        {
-          ...baseFields,
-          createdAt: snap.data().createdAt,
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true },
-      );
+      await setDoc(ref, {
+        ...baseFields,
+        createdAt: snap.data().createdAt,
+        updatedAt: serverTimestamp(),
+      });
     } else {
       await setDoc(ref, {
         ...baseFields,
@@ -140,20 +158,23 @@ export async function saveSchool(uid: string, school: SchoolIdentity): Promise<S
         updatedAt: serverTimestamp(),
       });
     }
-    return { ...school, id: safeId, ownerId: uid };
+    return { ...school, id: safeId, ownerId: uid, logoUrl: safeLogo };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
-export async function loadSchoolPeriods(uid: string, schoolId: string): Promise<PlanningPeriod[]> {
+export async function loadSchoolPeriods(
+  uid: string,
+  schoolId: string,
+): Promise<{ period: PlanningPeriod; lastAnalyzedAt: string | null }[]> {
   const path = `schools/${schoolId}/periods`;
   try {
     const q = query(collection(db, path), where('ownerId', '==', uid), limit(25));
     const snap = await getDocs(q);
     return snap.docs.map((d) => {
       const data = d.data();
-      return {
+      const period: PlanningPeriod = {
         id: d.id,
         schoolId,
         ownerId: uid,
@@ -163,9 +184,28 @@ export async function loadSchoolPeriods(uid: string, schoolId: string): Promise<
         paguAnggaran: Number(data.paguAnggaran || 0),
         rkjmYears: Array.isArray(data.rkjmYears) ? data.rkjmYears : [2027, 2028, 2029, 2030],
         archived: Boolean(data.archived),
-        docSettings: (data.docSettings || {}) as PlanningPeriod['docSettings'],
-        docNarratives: (data.docNarratives || {}) as PlanningPeriod['docNarratives'],
+        docSettings: {
+          namaPenyusun: String(data.docSettings?.namaPenyusun || ''),
+          namaKepalaSekolah: String(data.docSettings?.namaKepalaSekolah || ''),
+          nipKepalaSekolah: String(data.docSettings?.nipKepalaSekolah || ''),
+          tempat: String(data.docSettings?.tempat || ''),
+          tanggal: String(data.docSettings?.tanggal || ''),
+          tahunPerencanaan: String(data.docSettings?.tahunPerencanaan || ''),
+        },
+        docNarratives: {
+          kataPengantar: String(data.docNarratives?.kataPengantar || ''),
+          pendahuluan: String(data.docNarratives?.pendahuluan || ''),
+          gambaranUmum: String(data.docNarratives?.gambaranUmum || ''),
+          rencanaTindakLanjut: String(data.docNarratives?.rencanaTindakLanjut || ''),
+          monitoringEvaluasi: String(data.docNarratives?.monitoringEvaluasi || ''),
+          penutup: String(data.docNarratives?.penutup || ''),
+        },
       };
+      const lastAnalyzedAt =
+        typeof data.lastAnalyzedAt === 'string' && data.lastAnalyzedAt.trim()
+          ? data.lastAnalyzedAt
+          : null;
+      return { period, lastAnalyzedAt };
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
@@ -176,31 +216,50 @@ export async function savePeriodMeta(
   uid: string,
   schoolId: string,
   period: PlanningPeriod,
+  lastAnalyzedAt?: string | null,
 ): Promise<PlanningPeriod> {
   const safeId = sanitizeId(period.id, 'period');
-  const path = `schools/${schoolId}/periods/${safeId}`;
+  const safeSchoolId = sanitizeId(schoolId, 'school');
+  const path = `schools/${safeSchoolId}/periods/${safeId}`;
   try {
-    const ref = doc(db, 'schools', schoolId, 'periods', safeId);
+    const ref = doc(db, 'schools', safeSchoolId, 'periods', safeId);
     const snap = await getDoc(ref);
-    const payload = {
+    const tahunNum = Number(period.tahunAnggaran);
+    const validTahun =
+      Number.isFinite(tahunNum) && tahunNum >= 2020 && tahunNum <= 2100 ? Math.round(tahunNum) : 2027;
+    const payload: Record<string, unknown> = {
       id: safeId,
-      schoolId,
+      schoolId: safeSchoolId,
       ownerId: uid,
       label: (period.label || 'Periode').slice(0, 100),
       tahunPelajaran: (period.tahunPelajaran || '').slice(0, 30),
-      tahunAnggaran: Number(period.tahunAnggaran || 2027),
+      tahunAnggaran: validTahun,
       paguAnggaran: Math.max(0, Number(period.paguAnggaran || 0)),
-      rkjmYears: period.rkjmYears.slice(0, 6),
+      rkjmYears: (period.rkjmYears || []).slice(0, 6).map((y) => Number(y) || validTahun),
       archived: Boolean(period.archived),
-      docSettings: period.docSettings,
-      docNarratives: period.docNarratives,
+      docSettings: stripUndefined(period.docSettings || {}),
+      docNarratives: stripUndefined(period.docNarratives || {}),
     };
-    if (snap.exists()) {
-      await setDoc(ref, { ...payload, createdAt: snap.data().createdAt, updatedAt: serverTimestamp() });
-    } else {
-      await setDoc(ref, { ...payload, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+    if (typeof lastAnalyzedAt === 'string' && lastAnalyzedAt.trim()) {
+      payload.lastAnalyzedAt = lastAnalyzedAt.slice(0, 60);
+    } else if (snap.exists() && typeof snap.data().lastAnalyzedAt === 'string') {
+      payload.lastAnalyzedAt = String(snap.data().lastAnalyzedAt).slice(0, 60);
     }
-    return { ...period, id: safeId, schoolId, ownerId: uid };
+
+    if (snap.exists()) {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: snap.data().createdAt,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return { ...period, id: safeId, schoolId: safeSchoolId, ownerId: uid };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -214,7 +273,7 @@ export async function loadSubCollection<T>(
 ): Promise<T[]> {
   const path = `schools/${schoolId}/periods/${periodId}/${subCol}`;
   try {
-    const q = query(collection(db, path), where('ownerId', '==', uid), limit(250));
+    const q = query(collection(db, path), where('ownerId', '==', uid), limit(500));
     const snap = await getDocs(q);
     return snap.docs.map((d) => d.data().payload as T);
   } catch (error) {
@@ -229,30 +288,62 @@ export async function syncSubCollection<T extends { id: string }>(
   subCol: SubColName,
   items: T[],
 ): Promise<void> {
-  const path = `schools/${schoolId}/periods/${periodId}/${subCol}`;
+  const safeSchoolId = sanitizeId(schoolId, 'school');
+  const safePeriodId = sanitizeId(periodId, 'period');
+  const path = `schools/${safeSchoolId}/periods/${safePeriodId}/${subCol}`;
   try {
-    const q = query(collection(db, path), where('ownerId', '==', uid), limit(250));
+    const q = query(collection(db, path), where('ownerId', '==', uid), limit(500));
     const existingSnap = await getDocs(q);
-    const keepIds = new Set(items.map((i) => sanitizeId(i.id, subCol)));
 
-    const batch = writeBatch(db);
+    // Ensure unique sanitized IDs per subcollection item
+    const prepared: { safeId: string; payload: T }[] = [];
+    const seenIds = new Set<string>();
+    items.slice(0, 400).forEach((item, idx) => {
+      let safeId = sanitizeId(item.id || `${subCol}-${idx + 1}`, subCol);
+      if (seenIds.has(safeId)) {
+        safeId = sanitizeId(`${safeId}-${idx + 1}`, subCol);
+      }
+      seenIds.add(safeId);
+      prepared.push({ safeId, payload: stripUndefined({ ...item, id: item.id || safeId }) });
+    });
+
+    type Op =
+      | { kind: 'delete'; ref: ReturnType<typeof doc> }
+      | { kind: 'set'; ref: ReturnType<typeof doc>; payload: T };
+
+    const ops: Op[] = [];
     existingSnap.docs.forEach((d) => {
-      if (!keepIds.has(d.id)) {
-        batch.delete(d.ref);
+      if (!seenIds.has(d.id)) {
+        ops.push({ kind: 'delete', ref: d.ref });
       }
     });
-    items.slice(0, 150).forEach((item) => {
-      const safeId = sanitizeId(item.id, subCol);
-      const ref = doc(db, 'schools', schoolId, 'periods', periodId, subCol, safeId);
-      batch.set(ref, {
-        ownerId: uid,
-        schoolId,
-        periodId,
-        payload: item,
-        updatedAt: serverTimestamp(),
+    prepared.forEach(({ safeId, payload }) => {
+      ops.push({
+        kind: 'set',
+        ref: doc(db, 'schools', safeSchoolId, 'periods', safePeriodId, subCol, safeId),
+        payload,
       });
     });
-    await batch.commit();
+
+    // Commit in safe chunks well under Firestore's 500-op batch limit
+    const CHUNK = 350;
+    for (let i = 0; i < ops.length; i += CHUNK) {
+      const batch = writeBatch(db);
+      ops.slice(i, i + CHUNK).forEach((op) => {
+        if (op.kind === 'delete') {
+          batch.delete(op.ref);
+        } else {
+          batch.set(op.ref, {
+            ownerId: uid,
+            schoolId: safeSchoolId,
+            periodId: safePeriodId,
+            payload: op.payload,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
+      await batch.commit();
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -261,17 +352,20 @@ export async function syncSubCollection<T extends { id: string }>(
 export async function loadFullPeriodData(
   uid: string,
   schoolId: string,
-  period: PlanningPeriod,
+  entry: { period: PlanningPeriod; lastAnalyzedAt: string | null },
 ): Promise<PeriodData> {
-  const [indicators, priorities, rkjm, rkt, arkas, uploads, activityLogs] = await Promise.all([
-    loadSubCollection<PeriodData['indicators'][number]>(uid, schoolId, period.id, 'indicators'),
-    loadSubCollection<PeriodData['priorities'][number]>(uid, schoolId, period.id, 'priorities'),
-    loadSubCollection<PeriodData['rkjm'][number]>(uid, schoolId, period.id, 'rkjm'),
-    loadSubCollection<PeriodData['rkt'][number]>(uid, schoolId, period.id, 'rkt'),
-    loadSubCollection<PeriodData['arkas'][number]>(uid, schoolId, period.id, 'arkas'),
-    loadSubCollection<PeriodData['uploads'][number]>(uid, schoolId, period.id, 'uploads'),
-    loadSubCollection<PeriodData['activityLogs'][number]>(uid, schoolId, period.id, 'activityLogs'),
-  ]);
+  const { period, lastAnalyzedAt } = entry;
+  const [indicators, priorities, rkjm, rkt, arkas, arkasRefs, uploads, activityLogs] =
+    await Promise.all([
+      loadSubCollection<PeriodData['indicators'][number]>(uid, schoolId, period.id, 'indicators'),
+      loadSubCollection<PeriodData['priorities'][number]>(uid, schoolId, period.id, 'priorities'),
+      loadSubCollection<PeriodData['rkjm'][number]>(uid, schoolId, period.id, 'rkjm'),
+      loadSubCollection<PeriodData['rkt'][number]>(uid, schoolId, period.id, 'rkt'),
+      loadSubCollection<PeriodData['arkas'][number]>(uid, schoolId, period.id, 'arkas'),
+      loadSubCollection<PeriodData['arkasRefs'][number]>(uid, schoolId, period.id, 'arkasRefs'),
+      loadSubCollection<PeriodData['uploads'][number]>(uid, schoolId, period.id, 'uploads'),
+      loadSubCollection<PeriodData['activityLogs'][number]>(uid, schoolId, period.id, 'activityLogs'),
+    ]);
   return {
     period,
     indicators: indicators.sort((a, b) => a.kode.localeCompare(b.kode)),
@@ -279,10 +373,10 @@ export async function loadFullPeriodData(
     rkjm,
     rkt,
     arkas,
-    arkasRefs: [],
-    uploads,
-    activityLogs: activityLogs.sort((a, b) => b.timestamp.localeCompare(a.timestamp)),
-    lastAnalyzedAt: indicators.length > 0 ? new Date().toISOString() : null,
+    arkasRefs,
+    uploads: uploads.sort((a, b) => (b.uploadedAt || '').localeCompare(a.uploadedAt || '')),
+    activityLogs: activityLogs.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || '')),
+    lastAnalyzedAt: lastAnalyzedAt ?? (indicators.length > 0 ? new Date().toISOString() : null),
   };
 }
 
@@ -290,23 +384,48 @@ export async function saveFullPeriodSnapshot(
   uid: string,
   school: SchoolIdentity,
   data: PeriodData,
-): Promise<void> {
+): Promise<{ school: SchoolIdentity; period: PlanningPeriod }> {
   const savedSchool = await saveSchool(uid, school);
-  const savedPeriod = await savePeriodMeta(uid, savedSchool.id, data.period);
+  const savedPeriod = await savePeriodMeta(uid, savedSchool.id, data.period, data.lastAnalyzedAt);
   await Promise.all([
     syncSubCollection(uid, savedSchool.id, savedPeriod.id, 'indicators', data.indicators),
     syncSubCollection(uid, savedSchool.id, savedPeriod.id, 'priorities', data.priorities),
     syncSubCollection(uid, savedSchool.id, savedPeriod.id, 'rkjm', data.rkjm),
     syncSubCollection(uid, savedSchool.id, savedPeriod.id, 'rkt', data.rkt),
     syncSubCollection(uid, savedSchool.id, savedPeriod.id, 'arkas', data.arkas),
+    syncSubCollection(uid, savedSchool.id, savedPeriod.id, 'arkasRefs', data.arkasRefs),
     syncSubCollection(uid, savedSchool.id, savedPeriod.id, 'uploads', data.uploads),
-    syncSubCollection(uid, savedSchool.id, savedPeriod.id, 'activityLogs', data.activityLogs.slice(0, 50)),
+    syncSubCollection(
+      uid,
+      savedSchool.id,
+      savedPeriod.id,
+      'activityLogs',
+      data.activityLogs.slice(0, 50),
+    ),
   ]);
+  return { school: savedSchool, period: savedPeriod };
 }
 
-export async function deletePeriodFromCloud(schoolId: string, periodId: string): Promise<void> {
+export async function deletePeriodFromCloud(
+  uid: string,
+  schoolId: string,
+  periodId: string,
+): Promise<void> {
   const path = `schools/${schoolId}/periods/${periodId}`;
   try {
+    // Clean up child subcollections before removing period doc
+    for (const subCol of ALL_SUBCOLS) {
+      const subPath = `${path}/${subCol}`;
+      const snap = await getDocs(query(collection(db, subPath), where('ownerId', '==', uid), limit(500)));
+      if (!snap.empty) {
+        const CHUNK = 350;
+        for (let i = 0; i < snap.docs.length; i += CHUNK) {
+          const batch = writeBatch(db);
+          snap.docs.slice(i, i + CHUNK).forEach((d) => batch.delete(d.ref));
+          await batch.commit();
+        }
+      }
+    }
     await deleteDoc(doc(db, 'schools', schoolId, 'periods', periodId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);

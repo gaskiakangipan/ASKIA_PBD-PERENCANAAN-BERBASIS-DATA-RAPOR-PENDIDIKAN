@@ -114,9 +114,9 @@ export function DashboardView({
       {isDemoMode && (
         <div className="bg-[#FEF3C7] border border-amber-300/80 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm text-amber-950">
           <p>
-            <strong>Mode Data Contoh Aktif:</strong> Anda sedang meninjau data simulasi{' '}
+            <strong>Data Awal Siap Disesuaikan:</strong> Ruang kerja Anda saat ini memuat contoh{' '}
             <span className="font-semibold">{school.nama}</span>. Unggah file Rapor Pendidikan
-            Anda atau masuk dengan Google untuk menyimpan perubahan permanen ke cloud.
+            Anda atau sesuaikan identitas sekolah—seluruh perubahan tersimpan otomatis di akun Google Anda.
           </p>
           <button
             type="button"

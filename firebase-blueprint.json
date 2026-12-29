@@ -60,6 +60,7 @@
         "archived": { "type": "boolean" },
         "docSettings": { "type": "object" },
         "docNarratives": { "type": "object" },
+        "lastAnalyzedAt": { "type": "string", "maxLength": 60 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -115,6 +116,10 @@
     "/schools/{schoolId}/periods/{periodId}/uploads/{uploadId}": {
       "schema": { "$ref": "PeriodWorkspaceSnapshot" },
       "description": "Metadata riwayat unggahan Rapor Pendidikan dan referensi ARKAS"
+    },
+    "/schools/{schoolId}/periods/{periodId}/arkasRefs/{refId}": {
+      "schema": { "$ref": "PeriodWorkspaceSnapshot" },
+      "description": "Referensi kode kegiatan dan standar harga ARKAS unggahan sekolah"
     },
     "/schools/{schoolId}/periods/{periodId}/activityLogs/{logId}": {
       "schema": { "$ref": "PeriodWorkspaceSnapshot" },
