@@ -31,7 +31,11 @@ export async function postAiJson<T>(
   try {
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      credentials: 'same-origin',
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
@@ -72,10 +76,26 @@ export async function postAiJson<T>(
         };
       }
       if (res.status === 404) {
+        let backendAlive = false;
+        try {
+          const probe = await fetch('/api/health', {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            credentials: 'same-origin',
+          });
+          if (probe.ok) {
+            const ct = probe.headers.get('content-type') || '';
+            backendAlive = ct.includes('application/json');
+          }
+        } catch {
+          backendAlive = false;
+        }
         return {
           ok: false,
           status: res.status,
-          error: 'Layanan analisis AI tidak ditemukan pada server (HTTP 404). Muat ulang halaman dan coba lagi.',
+          error: backendAlive
+            ? `Endpoint ${url} tidak tersedia pada server aktif (HTTP 404). Muat ulang halaman lalu coba lagi.`
+            : 'Backend layanan AI (/api) belum aktif pada alamat aplikasi yang sedang dibuka. Pastikan Anda mengakses aplikasi melalui server penuh (bukan halaman statis) atau lakukan muat ulang/deploy ulang.',
         };
       }
       return {

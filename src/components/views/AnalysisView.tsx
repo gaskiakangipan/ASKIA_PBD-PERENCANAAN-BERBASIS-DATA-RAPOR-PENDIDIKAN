@@ -23,7 +23,7 @@ import { exportProcessedRaporExcel } from '../../lib/exportExcel';
 import { exportAnalisisPdf } from '../../lib/exportPdf';
 import { CategoryText, Modal, SectionHeader, TrendText } from '../SharedUI';
 
-const AI_BATCH_SIZE = 5;
+const AI_BATCH_SIZE = 3;
 const AI_MAX_BATCH_INDICATORS = 15;
 
 interface AiAnalysisItem {

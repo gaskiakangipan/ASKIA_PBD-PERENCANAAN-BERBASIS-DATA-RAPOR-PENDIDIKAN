@@ -2,11 +2,29 @@ import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'path';
 import fs from 'fs';
+import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { z } from 'zod';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function readCliArg(flag: string): string | undefined {
+  const idx = process.argv.indexOf(flag);
+  if (idx >= 0 && idx + 1 < process.argv.length) {
+    return process.argv[idx + 1];
+  }
+  const inline = process.argv.find((arg) => arg.startsWith(`${flag}=`));
+  if (inline) {
+    return inline.slice(flag.length + 1);
+  }
+  return undefined;
+}
+
 const app = express();
-const PORT = Number(process.env.PORT || 3000);
+const cliPort = Number(readCliArg('--port'));
+const PORT = Number.isFinite(cliPort) && cliPort > 0 ? cliPort : Number(process.env.PORT || 3000);
+const HOST = readCliArg('--host') || '0.0.0.0';
 const isProduction = process.env.NODE_ENV === 'production';
 
 app.use(express.json({ limit: '4mb' }));
@@ -518,17 +536,19 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
+    const distPath = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
       app.get('*', (_req, res) => {
         res.sendFile(path.join(distPath, 'index.html'));
       });
+    } else {
+      console.warn(`[server] dist folder not found at ${distPath}`);
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`ASKIA PBD server listening on http://localhost:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`ASKIA PBD server listening on http://${HOST}:${PORT} (${isProduction ? 'production' : 'development'})`);
   });
 }
 
