@@ -75,8 +75,8 @@ export function Sidebar({
             <div className="text-sm font-extrabold tracking-tight text-white truncate">
               ASKIA PBD
             </div>
-            <div className="text-[11px] text-purple-200 truncate">
-              Perencanaan Sekolah
+            <div className="text-[11px] leading-tight text-purple-200">
+              Perencanaan Berbasis Data
             </div>
           </div>
         </div>
